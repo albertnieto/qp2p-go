@@ -18,5 +18,9 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race ./...
+      - name: Fuzz (short)
+        run: |
+          go test -run='^$' -fuzz=FuzzPeerInput -fuzztime=20s ./internal/qkd/
+          go test -run='^$' -fuzz=FuzzPolyDistinct -fuzztime=10s ./internal/uhash/
       - name: Demo
-        run: go run ./cmd/qkd demo
+        run: go run ./cmd/qkd demo -q

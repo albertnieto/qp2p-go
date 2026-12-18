@@ -1,15 +1,11 @@
-// Command qkd runs a simulated Quantum Key Distribution (BB84) session between
-// two peers and then lets them chat with messages encrypted by the shared key.
+// Command qkd runs a simulated BB84 quantum key distribution between peers.
 //
-// Usage:
-//
-//	qkd listen  [flags]   wait for a peer (plays Bob, who measures photons)
-//	qkd connect [flags]   connect to a peer (plays Alice, who sends photons)
-//	qkd demo    [flags]   run both peers in one process and print the result
+// Run "qkd help" for the list of commands.
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -22,88 +18,183 @@ import (
 	"strings"
 	"time"
 
+	"github.com/albertnieto/qp2p-go/internal/network"
+	"github.com/albertnieto/qp2p-go/internal/psk"
 	"github.com/albertnieto/qp2p-go/internal/qkd"
 	"github.com/albertnieto/qp2p-go/pkg/logger"
 )
 
-const usage = `qkd - simulated quantum key distribution (BB84) between two peers
+const usage = `qkd - simulated quantum key distribution (BB84) between peers
 
 Usage:
-  qkd listen  [flags]   wait for a peer to connect (this side plays Bob)
-  qkd connect [flags]   connect to a waiting peer (this side plays Alice)
-  qkd demo    [flags]   run both peers in this process and show the result
+  qkd psk -out FILE     create a pre-shared key pool (copy it to both peers over a trusted path)
+  qkd listen  [flags]   wait for a peer (plays Bob, who measures photons)
+  qkd connect [flags]   connect to a peer (plays Alice, who sends photons)
+  qkd eve     [flags]   run an eavesdropper between the two peers
+  qkd demo    [flags]   run Alice, Bob and optionally Eve in one process
+  qkd network [flags]   run a demo network with trusted relays
 
-Run "qkd <command> -h" to see the flags of a command.
+Run "qkd <command> -h" for the flags of a command.
 
-Example (two terminals on the same computer):
-  qkd listen
-  qkd connect
+Example (three terminals, same computer):
+  qkd psk -out alice.psk && cp alice.psk bob.psk
+  qkd listen  -psk bob.psk
+  qkd connect -psk alice.psk
 `
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-
-	var err error
-	switch os.Args[1] {
-	case "listen":
-		err = runListen(ctx, os.Args[2:])
-	case "connect":
-		err = runConnect(ctx, os.Args[2:])
-	case "demo":
-		err = runDemo(os.Args[2:])
-	case "-h", "--help", "help":
-		fmt.Print(usage)
-		return
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
-		os.Exit(2)
-	}
-	if err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		logger.Error.Println(err)
 		os.Exit(1)
 	}
 }
 
-type commonFlags struct {
-	quantum   string
-	classical string
-	verbose   bool
-	quiet     bool
-	showKey   bool
+// run executes one command. It never calls os.Exit so tests can use it.
+func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprint(stdout, usage)
+		return errors.New("missing command")
+	}
+	rest := args[1:]
+	switch args[0] {
+	case "psk":
+		return runPSK(rest, stdout)
+	case "listen":
+		return runListen(ctx, rest, stdin, stdout)
+	case "connect":
+		return runConnect(ctx, rest, stdin, stdout)
+	case "eve":
+		return runEve(ctx, rest, stdout)
+	case "demo":
+		return runDemo(rest, stdout)
+	case "network":
+		return runNetwork(rest, stdout)
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, usage)
+		return nil
+	}
+	fmt.Fprint(stdout, usage)
+	return fmt.Errorf("unknown command %q", args[0])
 }
 
-func addCommon(fs *flag.FlagSet, c *commonFlags, quantumDefault, classicalDefault string) {
-	fs.StringVar(&c.quantum, "quantum", quantumDefault, "address of the quantum channel")
-	fs.StringVar(&c.classical, "classical", classicalDefault, "address of the classical channel")
+func newFlagSet(name string, out io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(out)
+	return fs
+}
+
+// --- shared flags ---
+
+type common struct {
+	quantum, classical string
+	psk                string
+	noAuth             bool
+	cipher             string
+	timeout            time.Duration
+	verbose, quiet     bool
+	showKey            bool
+	security           qkd.SecurityParams
+}
+
+func (c *common) add(fs *flag.FlagSet, quantum, classical string) {
+	fs.StringVar(&c.quantum, "quantum", quantum, "address of the quantum channel")
+	fs.StringVar(&c.classical, "classical", classical, "address of the classical channel")
+	fs.StringVar(&c.psk, "psk", "", "pre-shared key pool file (authenticates the classical channel)")
+	fs.BoolVar(&c.noAuth, "insecure-no-auth", false, "turn authentication off (INSECURE: for tests only)")
+	fs.StringVar(&c.cipher, "cipher", "aes", "message encryption: aes (AES-256-GCM) or otp (one-time pad)")
+	fs.DurationVar(&c.timeout, "timeout", qkd.DefaultTimeout, "how long to wait for each protocol message")
 	fs.BoolVar(&c.verbose, "v", false, "show debug logs")
 	fs.BoolVar(&c.quiet, "q", false, "hide info logs")
-	fs.BoolVar(&c.showKey, "show-key", false, "print the shared key (for learning only; never do this with real keys)")
+	fs.BoolVar(&c.showKey, "show-key", false, "print the key (for learning only)")
+	fs.Float64Var(&c.security.MaxQBER, "max-qber", qkd.DefaultMaxQBER, "highest accepted error rate (Q_tol)")
+	fs.Float64Var(&c.security.EpsSec, "eps-sec", qkd.DefaultEpsSec, "secrecy parameter ε_sec")
+	fs.Float64Var(&c.security.EpsCor, "eps-cor", qkd.DefaultEpsCor, "correctness parameter ε_cor")
 }
 
-func (c commonFlags) applyLogging() {
+func (c *common) config() (qkd.Config, error) {
 	logger.SetVerbose(c.verbose)
 	logger.SetQuiet(c.quiet)
+	cfg := qkd.Config{Security: c.security, Cipher: qkd.Cipher(c.cipher), Timeout: c.timeout, NoAuth: c.noAuth}
+	switch {
+	case c.noAuth:
+		logger.Warning.Println("authentication is OFF: a man-in-the-middle on the classical channel can break this session")
+	case c.psk == "":
+		return cfg, errors.New("a pre-shared key pool is needed: create one with `qkd psk -out FILE` and pass it with -psk (or use -insecure-no-auth for tests)")
+	default:
+		pool, err := psk.Load(c.psk)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.PSK = pool
+	}
+	return cfg, nil
 }
 
-func addAliceFlags(fs *flag.FlagSet, cfg *qkd.Config) {
+func addFiber(fs *flag.FlagSet, cfg *qkd.Config) {
 	fs.IntVar(&cfg.Photons, "photons", qkd.DefaultPhotons, "number of photons to send")
-	fs.Float64Var(&cfg.SampleFraction, "sample", qkd.DefaultSampleFraction, "share of sifted bits used to check the error rate")
-	fs.Float64Var(&cfg.MaxQBER, "max-qber", qkd.DefaultMaxQBER, "highest accepted error rate")
-	fs.Float64Var(&cfg.Channel.Noise, "noise", 0, "chance (0-1) that the channel flips a photon")
-	fs.BoolVar(&cfg.Channel.Eavesdropper, "eve", false, "simulate a spy (intercept-resend attack) on the quantum channel")
+	fs.Float64Var(&cfg.TestBasisProb, "test-prob", qkd.DefaultTestBasisProb, "chance that a photon uses the test basis")
+	fs.Float64Var(&cfg.Channel.DistanceKm, "km", 0, "fiber length in km")
+	fs.Float64Var(&cfg.Channel.AttenuationDBPerKm, "loss", 0.2, "fiber loss in dB per km")
+	fs.Float64Var(&cfg.Channel.Noise, "noise", 0, "chance (0-1) that the fiber flips a photon")
 }
 
-func runListen(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("listen", flag.ExitOnError)
-	var c commonFlags
-	addCommon(fs, &c, ":9000", ":9001")
-	fs.Parse(args)
-	c.applyLogging()
+func addDetector(fs *flag.FlagSet, cfg *qkd.Config) {
+	fs.Float64Var(&cfg.Detector.Efficiency, "efficiency", 1, "detector efficiency (0-1)")
+	fs.Float64Var(&cfg.Detector.DarkCount, "dark", 0, "dark count probability per time slot")
+}
+
+func addEve(fs *flag.FlagSet, cfg *qkd.EveConfig) {
+	attack := (*string)(&cfg.Attack)
+	fs.StringVar(attack, "attack", "intercept", "attack: none, intercept or breidbart")
+	fs.Float64Var(&cfg.Fraction, "fraction", 1, "share of photons Eve attacks (0-1)")
+	fs.BoolVar(&cfg.Tamper, "tamper", false, "also change one public message (shows why authentication is needed)")
+}
+
+// --- commands ---
+
+func runPSK(args []string, stdout io.Writer) error {
+	fs := newFlagSet("psk", stdout)
+	out := fs.String("out", "", "file to write (required)")
+	size := fs.Int("size", 4096, "pool size in bytes (each key exchange uses 48 and refills 48)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" {
+		return errors.New("-out is required")
+	}
+	if _, err := os.Stat(*out); err == nil {
+		return fmt.Errorf("%s already exists (refusing to overwrite a key file)", *out)
+	}
+	pool, err := psk.Generate(*size)
+	if err != nil {
+		return err
+	}
+	if err := pool.SaveAs(*out); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Created pool %s (%d bytes) in %s.\nCopy it to the other peer over a trusted path (USB stick, in person). Keep it secret.\n", pool.ID(), *size, *out)
+	return nil
+}
+
+func runListen(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	fs := newFlagSet("listen", stdout)
+	var c common
+	c.add(fs, ":9000", ":9001")
+	var cfg qkd.Config
+	addDetector(fs, &cfg)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	base, err := c.config()
+	if err != nil {
+		return err
+	}
+	cfg.Security, cfg.Cipher, cfg.Timeout, cfg.NoAuth, cfg.PSK = base.Security, base.Cipher, base.Timeout, base.NoAuth, base.PSK
 
 	ln, err := qkd.Listen(c.quantum, c.classical)
 	if err != nil {
@@ -111,34 +202,38 @@ func runListen(ctx context.Context, args []string) error {
 	}
 	defer ln.Close()
 	logger.Info.Printf("waiting for a peer (quantum %s, classical %s)", ln.QuantumAddr(), ln.ClassicalAddr())
-
 	q, cl, err := ln.Accept(ctx)
 	if err != nil {
 		return err
 	}
-	ln.Close() // only one peer per session
-	sess, err := qkd.Accept(q, cl)
+	ln.Close()
+	sess, err := qkd.Accept(q, cl, cfg)
 	if err != nil {
-		q.Close()
-		cl.Close()
+		closeBoth(q, cl)
 		return err
 	}
 	defer sess.Close()
-	printStats(sess, c.showKey)
-	return chat(ctx, sess)
+	printStats(stdout, sess, c.showKey)
+	return chat(ctx, sess, stdin, stdout)
 }
 
-func runConnect(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("connect", flag.ExitOnError)
-	var c commonFlags
+func runConnect(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	fs := newFlagSet("connect", stdout)
+	var c common
+	c.add(fs, "127.0.0.1:9000", "127.0.0.1:9001")
 	var cfg qkd.Config
-	addCommon(fs, &c, "127.0.0.1:9000", "127.0.0.1:9001")
-	addAliceFlags(fs, &cfg)
-	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the peer")
-	fs.Parse(args)
-	c.applyLogging()
+	addFiber(fs, &cfg)
+	wait := fs.Duration("wait", 30*time.Second, "how long to wait for the peer to appear")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	base, err := c.config()
+	if err != nil {
+		return err
+	}
+	cfg.Security, cfg.Cipher, cfg.Timeout, cfg.NoAuth, cfg.PSK = base.Security, base.Cipher, base.Timeout, base.NoAuth, base.PSK
 
-	dctx, cancel := context.WithTimeout(ctx, *timeout)
+	dctx, cancel := context.WithTimeout(ctx, *wait)
 	q, cl, err := qkd.Dial(dctx, c.quantum, c.classical)
 	cancel()
 	if err != nil {
@@ -146,149 +241,310 @@ func runConnect(ctx context.Context, args []string) error {
 	}
 	sess, err := qkd.Initiate(q, cl, cfg)
 	if err != nil {
-		q.Close()
-		cl.Close()
+		closeBoth(q, cl)
 		return err
 	}
 	defer sess.Close()
-	printStats(sess, c.showKey)
-	return chat(ctx, sess)
+	printStats(stdout, sess, c.showKey)
+	return chat(ctx, sess, stdin, stdout)
 }
 
-func runDemo(args []string) error {
-	fs := flag.NewFlagSet("demo", flag.ExitOnError)
-	var cfg qkd.Config
-	addAliceFlags(fs, &cfg)
+func runEve(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := newFlagSet("eve", stdout)
+	listenQ := fs.String("listen-quantum", ":9000", "where Alice connects (quantum)")
+	listenC := fs.String("listen-classical", ":9001", "where Alice connects (classical)")
+	toQ := fs.String("to-quantum", "127.0.0.1:9100", "Bob's quantum address")
+	toC := fs.String("to-classical", "127.0.0.1:9101", "Bob's classical address")
 	verbose := fs.Bool("v", false, "show debug logs")
-	fs.Parse(args)
+	var ec qkd.EveConfig
+	addEve(fs, &ec)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	logger.SetVerbose(*verbose)
-
-	ln, err := qkd.Listen("127.0.0.1:0", "127.0.0.1:0")
+	eve, err := qkd.NewEve(ec)
+	if err != nil {
+		return err
+	}
+	ln, err := qkd.Listen(*listenQ, *listenC)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
-
-	type bobResult struct {
-		sess *qkd.Session
-		err  error
-	}
-	bobCh := make(chan bobResult, 1)
-	go func() {
-		q, c, err := ln.Accept(context.Background())
-		if err != nil {
-			bobCh <- bobResult{nil, err}
-			return
-		}
-		s, err := qkd.Accept(q, c)
-		if err != nil {
-			q.Close()
-			c.Close()
-		}
-		bobCh <- bobResult{s, err}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	q, c, err := qkd.Dial(ctx, ln.QuantumAddr().String(), ln.ClassicalAddr().String())
+	logger.Info.Printf("[Eve] waiting for Alice on %s / %s, forwarding to Bob at %s / %s", ln.QuantumAddr(), ln.ClassicalAddr(), *toQ, *toC)
+	aq, ac, err := ln.Accept(ctx)
 	if err != nil {
 		return err
 	}
-	alice, aliceErr := qkd.Initiate(q, c, cfg)
-	if aliceErr != nil {
-		q.Close()
-		c.Close()
+	bq, bc, err := qkd.Dial(ctx, *toQ, *toC)
+	if err != nil {
+		closeBoth(aq, ac)
+		return err
 	}
-	bob := <-bobCh
-	if aliceErr != nil {
-		if errors.Is(aliceErr, qkd.ErrEavesdropperDetected) {
-			fmt.Println()
-			fmt.Println("RESULT: the error rate was too high, so Alice and Bob threw the key away.")
-			fmt.Println("        This is how BB84 detects a spy on the quantum channel.")
-			return nil
-		}
-		return aliceErr
-	}
-	if bob.err != nil {
-		return bob.err
-	}
-	defer alice.Close()
-	defer bob.sess.Close()
+	err = eve.Relay(aq, ac, bq, bc)
+	printEve(stdout, eve.Stats())
+	return err
+}
 
-	fmt.Println()
-	printStats(bob.sess, true)
-	same := hex.EncodeToString(alice.Key()) == hex.EncodeToString(bob.sess.Key())
-	fmt.Printf("Alice and Bob have the same key: %v\n", same)
+func runDemo(args []string, stdout io.Writer) error {
+	fs := newFlagSet("demo", stdout)
+	var c common
+	var cfg qkd.Config
+	var ec qkd.EveConfig
+	addFiber(fs, &cfg)
+	addDetector(fs, &cfg)
+	addEve(fs, &ec)
+	withEve := fs.Bool("eve", false, "put an eavesdropper on the quantum channel")
+	fs.StringVar(&c.cipher, "cipher", "aes", "message encryption: aes or otp")
+	fs.BoolVar(&c.noAuth, "insecure-no-auth", false, "turn authentication off (INSECURE)")
+	fs.BoolVar(&c.verbose, "v", false, "show debug logs")
+	fs.BoolVar(&c.quiet, "q", false, "hide info logs")
+	fs.Float64Var(&c.security.MaxQBER, "max-qber", qkd.DefaultMaxQBER, "highest accepted error rate")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	logger.SetVerbose(c.verbose)
+	logger.SetQuiet(c.quiet)
+	cfg.Security, cfg.Cipher, cfg.NoAuth = c.security, qkd.Cipher(c.cipher), c.noAuth
+	alice, bob := cfg, cfg
+	alice.Detector = qkd.DetectorOptions{}
+	bob.Channel, bob.Photons = qkd.ChannelOptions{}, 0
+	if !c.noAuth {
+		pool, err := psk.Generate(1024)
+		if err != nil {
+			return err
+		}
+		alice.PSK, bob.PSK = pool, pool.Clone()
+	}
+	var ecp *qkd.EveConfig
+	if *withEve || ec.Tamper {
+		ecp = &ec
+	}
+	return demo(stdout, alice, bob, ecp)
+}
+
+func demo(stdout io.Writer, alice, bob qkd.Config, ec *qkd.EveConfig) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	bobLn, err := qkd.Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer bobLn.Close()
+	target := bobLn
+	var eve *qkd.Eve
+	if ec != nil {
+		if eve, err = qkd.NewEve(*ec); err != nil {
+			return err
+		}
+		eveLn, err := qkd.Listen("127.0.0.1:0", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		defer eveLn.Close()
+		target = eveLn
+		go func() {
+			aq, ac, err := eveLn.Accept(ctx)
+			if err != nil {
+				return
+			}
+			bq, bc, err := qkd.Dial(ctx, bobLn.QuantumAddr().String(), bobLn.ClassicalAddr().String())
+			if err != nil {
+				closeBoth(aq, ac)
+				return
+			}
+			eve.Relay(aq, ac, bq, bc)
+		}()
+	}
+	type res struct {
+		s   *qkd.Session
+		err error
+	}
+	bobCh := make(chan res, 1)
+	go func() {
+		q, c, err := bobLn.Accept(ctx)
+		if err != nil {
+			bobCh <- res{nil, err}
+			return
+		}
+		s, err := qkd.Accept(q, c, bob)
+		if err != nil {
+			closeBoth(q, c)
+		}
+		bobCh <- res{s, err}
+	}()
+	q, c, err := qkd.Dial(ctx, target.QuantumAddr().String(), target.ClassicalAddr().String())
+	if err != nil {
+		return err
+	}
+	as, aerr := qkd.Initiate(q, c, alice)
+	if aerr != nil {
+		closeBoth(q, c)
+	}
+	br := <-bobCh
+	if eve != nil {
+		defer printEve(stdout, eve.Stats())
+	}
+	if aerr != nil || br.err != nil {
+		fmt.Fprintln(stdout)
+		switch {
+		case errors.Is(aerr, qkd.ErrEavesdropperDetected):
+			fmt.Fprintln(stdout, "RESULT: the error rate was above the tolerance, so Alice and Bob threw the key away.")
+			fmt.Fprintln(stdout, "        This is how BB84 detects a spy on the quantum channel.")
+		case errors.Is(aerr, qkd.ErrAuthFailed) || errors.Is(br.err, qkd.ErrAuthFailed):
+			fmt.Fprintln(stdout, "RESULT: authentication failed, so Alice and Bob threw the key away.")
+			fmt.Fprintln(stdout, "        Someone changed the public messages.")
+		default:
+			return errors.Join(aerr, br.err)
+		}
+		return nil
+	}
+	defer as.Close()
+	defer br.s.Close()
+	fmt.Fprintln(stdout)
+	printStats(stdout, as, true)
+	printStats(stdout, br.s, false)
+	same := bytes.Equal(as.Key(), br.s.Key())
+	fmt.Fprintf(stdout, "Alice and Bob have the same key: %v\n", same)
 	if !same {
 		return errors.New("keys differ")
 	}
-
-	// Send one encrypted message to show the key in use.
-	const text = "Hello Bob, this message is encrypted with our quantum key!"
-	if err := alice.Send(text); err != nil {
-		return err
-	}
-	got, err := bob.sess.Receive()
+	const text = "Hello Bob, this message is protected by our quantum key!"
+	errc := make(chan error, 1)
+	go func() { errc <- as.Send([]byte(text)) }()
+	got, err := br.s.Receive()
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Alice sent an encrypted message. Bob decrypted: %q\n", got)
+	if err := <-errc; err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Alice sent an encrypted message (%s). Bob decrypted: %q\n", as.Cipher, got)
 	return nil
 }
 
-func printStats(s *qkd.Session, showKey bool) {
-	st := s.Stats
-	fmt.Println("=== Quantum key exchange finished ===")
-	fmt.Printf("  Role:                     %s\n", s.Role)
-	fmt.Printf("  Photons sent:             %d\n", st.Photons)
-	fmt.Printf("  Kept after sifting:       %d\n", st.Sifted)
-	fmt.Printf("  Used to check errors:     %d (%d errors, error rate %.2f%%)\n", st.Sampled, st.Errors, 100*st.QBER)
-	fmt.Printf("  Raw key bits:             %d\n", st.RawKeyBits)
-	if s.Role == qkd.RoleBob {
-		fmt.Printf("  Bits fixed by Cascade:    %d\n", st.Corrected)
+func runNetwork(args []string, stdout io.Writer) error {
+	fs := newFlagSet("network", stdout)
+	km := fs.Float64("km", 10, "length of every fiber link in km")
+	noise := fs.Float64("noise", 0.01, "fiber noise")
+	size := fs.Int("size", 32, "end-to-end key size in bytes")
+	quiet := fs.Bool("q", true, "hide protocol logs")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	fmt.Printf("  Bits revealed in public:  %d\n", st.Leaked)
-	fmt.Printf("  Estimated secret bits:    %d\n", st.SecureBits)
-	fmt.Printf("  Final key size:           %d bits\n", qkd.KeySize*8)
-	if showKey {
-		fmt.Printf("  Key:                      %s\n", hex.EncodeToString(s.Key()))
+	logger.SetQuiet(*quiet)
+	n := network.New()
+	defer n.Close()
+	cfg := network.LinkConfig{Channel: qkd.ChannelOptions{DistanceKm: *km, AttenuationDBPerKm: 0.2, Noise: *noise}, Photons: 1 << 18}
+	fmt.Fprintln(stdout, "Building the network: alice - relay1 - relay2 - bob, and relay1 - carol")
+	for _, e := range [][2]string{{"alice", "relay1"}, {"relay1", "relay2"}, {"relay2", "bob"}, {"relay1", "carol"}} {
+		st, err := n.AddLink(e[0], e[1], cfg)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "  link %-6s - %-6s  error rate %.2f%%, %d secret bits\n", e[0], e[1], 100*st.QBER, st.SecretBits)
 	}
-	fmt.Println()
+	for _, p := range [][2]string{{"alice", "bob"}, {"carol", "bob"}} {
+		d, err := n.DistributeKey(p[0], p[1], *size)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "\nKey %s -> %s over %s\n  key: %s\n  seen in clear text by relays: %v\n",
+			p[0], p[1], strings.Join(d.Path, " -> "), hex.EncodeToString(d.Key), d.SeenBy)
+	}
+	fmt.Fprintln(stdout, "\nNote: with trusted relays, every relay on the path knows the key.")
+	return nil
 }
 
-// chat reads lines from stdin and sends them encrypted; received messages are
-// printed. It ends when the user types /quit, stdin closes, or the peer leaves.
-func chat(ctx context.Context, s *qkd.Session) error {
-	fmt.Println("Secure chat ready. Type a message and press Enter. Type /quit to leave.")
+// --- output helpers ---
 
+func closeBoth(a, b net.Conn) {
+	a.Close()
+	b.Close()
+}
+
+func printStats(w io.Writer, s *qkd.Session, showKey bool) {
+	st := s.Stats
+	fmt.Fprintf(w, "=== %s: quantum key exchange finished ===\n", s.Role)
+	fmt.Fprintf(w, "  Photons sent:               %d\n", st.Photons)
+	fmt.Fprintf(w, "  Detected by Bob:            %d\n", st.Detected)
+	fmt.Fprintf(w, "  Raw key bits (n):           %d\n", st.RawKeyBits)
+	fmt.Fprintf(w, "  Test bits (k):              %d (%d errors, error rate %.2f%%)\n", st.TestBits, st.TestErrors, 100*st.QBER)
+	fmt.Fprintf(w, "  Statistical margin (μ):     %.2f%%\n", 100*st.Margin)
+	if s.Role == qkd.RoleBob {
+		fmt.Fprintf(w, "  Bits fixed by Cascade:      %d\n", st.Corrected)
+	}
+	fmt.Fprintf(w, "  Parity bits revealed:       %d\n", st.LeakEC)
+	fmt.Fprintf(w, "  Key check hash bits:        %d\n", st.VerifyBits)
+	fmt.Fprintf(w, "  Secret key length (ℓ):      %d bits\n", st.SecretBits)
+	if st.Authenticated {
+		fmt.Fprintf(w, "  Used to refill PSK pool:    %d bytes\n", st.PSKUsed)
+	} else {
+		fmt.Fprintln(w, "  Authentication:             OFF (insecure)")
+	}
+	fmt.Fprintf(w, "  Key for messages:           %d bytes (%s)\n", st.KeyBytes, s.Cipher)
+	if showKey {
+		k := s.Key()
+		more := ""
+		if len(k) > 16 {
+			k, more = k[:16], fmt.Sprintf("... (%d more bytes)", len(k)-16)
+		}
+		fmt.Fprintf(w, "  Key (start):                %s%s\n", hex.EncodeToString(k), more)
+	}
+	fmt.Fprintln(w)
+}
+
+func printEve(w io.Writer, st qkd.EveStats) {
+	fmt.Fprintf(w, "=== Eve ===\n  Photons seen: %d, attacked: %d\n", st.Photons, st.Attacked)
+	if st.TestBitsAttacked > 0 {
+		fmt.Fprintf(w, "  Of the revealed test bits she had attacked: guessed %d of %d (%.1f%%)\n",
+			st.TestBitsGuessed, st.TestBitsAttacked, 100*float64(st.TestBitsGuessed)/float64(st.TestBitsAttacked))
+	}
+	if st.Tampered {
+		fmt.Fprintln(w, "  She changed one public message.")
+	}
+	fmt.Fprintln(w)
+}
+
+// chat reads lines from stdin and sends them; received messages are printed.
+// It ends on /quit, end of input, or when the peer leaves.
+func chat(ctx context.Context, s *qkd.Session, stdin io.Reader, stdout io.Writer) error {
+	fmt.Fprintln(stdout, "Secure chat ready. Type a message and press Enter. Type /quit to leave.")
 	recvErr := make(chan error, 1)
+	recvDone := make(chan struct{})
 	go func() {
+		defer close(recvDone)
 		for {
 			msg, err := s.Receive()
 			if err != nil {
 				recvErr <- err
 				return
 			}
-			fmt.Printf("peer> %s\n", msg)
+			fmt.Fprintf(stdout, "peer> %s\n", msg)
 		}
 	}()
-
+	// Before returning, close the session (this unblocks Receive) and wait
+	// for the receiving goroutine, so nothing writes to stdout afterwards.
+	defer func() {
+		s.Close()
+		<-recvDone
+	}()
 	lines := make(chan string)
 	go func() {
-		sc := bufio.NewScanner(os.Stdin)
+		sc := bufio.NewScanner(stdin)
+		sc.Buffer(nil, qkd.MaxChatMessage)
 		for sc.Scan() {
 			lines <- sc.Text()
 		}
 		close(lines)
 	}()
-
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case err := <-recvErr:
-			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-				fmt.Println("The peer left the chat.")
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+				fmt.Fprintln(stdout, "The peer left the chat.")
 				return nil
 			}
 			return err
@@ -296,14 +552,13 @@ func chat(ctx context.Context, s *qkd.Session) error {
 			if !ok {
 				return nil
 			}
-			line = strings.TrimSpace(line)
-			if line == "" {
+			if line = strings.TrimSpace(line); line == "" {
 				continue
 			}
-			if line == "/quit" || line == "exit" {
+			if line == "/quit" {
 				return nil
 			}
-			if err := s.Send(line); err != nil {
+			if err := s.Send([]byte(line)); err != nil {
 				return err
 			}
 		}

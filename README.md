@@ -1,131 +1,148 @@
 # qp2p-go
 
-Simulation of a P2P network using Quantum Key Distribution (QKD) over a quantum and a classical channel.
+A simulation of **Quantum Key Distribution (QKD)** between peers, written in Go.
+Two peers use the **BB84** protocol over a simulated quantum channel and a
+classical channel to agree on a secret key. Then they chat with messages
+encrypted by that key.
 
-Two peers use the **BB84** protocol to agree on a secret 256-bit key, then use
-that key to chat with encrypted messages (AES-256-GCM). The program can also
-simulate a noisy channel and a spy ("Eve"), so you can see how BB84 detects
-someone listening.
+The project follows the security accounting of real QKD (finite-key analysis,
+universal hashing, authenticated classical channel). You can also add noise,
+fiber loss and an eavesdropper to see how the protocol reacts.
 
-> This is a **simulation** for learning. The "photons" are numbers sent over a
-> normal TCP connection, so a real attacker could simply read them. Do not use
-> it to protect real secrets.
+> This is a **simulation for learning and research**. The "photons" are numbers
+> sent over TCP, so a real attacker could read them. Do not use it to protect
+> real secrets. See [DESIGN.md](DESIGN.md) for exactly what is and is not
+> modeled, the formulas, the references and the known limitations.
 
 ## Requirements
 
-- [Go](https://go.dev/dl/) 1.23 or newer.
+[Go](https://go.dev/dl/) 1.23 or newer.
 
 ## Quick start
 
-Run both peers in one process and see the result:
+Run Alice and Bob in one process:
 
 ```sh
 go run ./cmd/qkd demo
 ```
 
-Try it with a noisy channel, or with a spy:
+Add noise, a long fiber, or a spy:
 
 ```sh
-go run ./cmd/qkd demo -noise 0.03   # 3% of photons are flipped; errors get fixed
-go run ./cmd/qkd demo -eve          # a spy measures every photon; the key is thrown away
+go run ./cmd/qkd demo -noise 0.02 -km 10 -photons 262144   # errors get fixed
+go run ./cmd/qkd demo -eve                                 # the spy is detected, key discarded
+go run ./cmd/qkd demo -eve -attack breidbart               # a smarter spy, also detected
+go run ./cmd/qkd demo -eve -attack none -tamper            # spy changes a public message: caught by authentication
+go run ./cmd/qkd demo -cipher otp                          # one-time-pad messages
 ```
 
-## Chat between two terminals
-
-Terminal 1 waits for a peer (this side plays **Bob**, who measures photons):
+A network with trusted relays (`alice - relay1 - relay2 - bob`):
 
 ```sh
-go run ./cmd/qkd listen
+go run ./cmd/qkd network
 ```
 
-Terminal 2 connects (this side plays **Alice**, who sends photons):
+## Two programs, real TCP
+
+Both peers need the same **pre-shared key file**. It authenticates the public
+messages (without it, a man in the middle could impersonate both peers). Create
+it once and copy it to the other peer over a trusted path (USB stick, in person):
 
 ```sh
-go run ./cmd/qkd connect
+go run ./cmd/qkd psk -out alice.psk
+cp alice.psk bob.psk
 ```
 
-When the key exchange is done, both terminals show a summary. Then you can type
-messages. They are encrypted with the shared key. Type `/quit` to leave.
-
-To use two different computers, start `listen` on one computer, then on the other run:
+Terminal 1 waits for a peer (plays **Bob**, who measures photons):
 
 ```sh
-go run ./cmd/qkd connect -quantum 192.168.1.10:9000 -classical 192.168.1.10:9001
+go run ./cmd/qkd listen -psk bob.psk
 ```
 
-(Replace `192.168.1.10` with the first computer's IP address. Ports 9000 and 9001
-must be open.)
+Terminal 2 connects (plays **Alice**, who sends photons):
 
-### Flags
+```sh
+go run ./cmd/qkd connect -psk alice.psk -noise 0.01
+```
+
+Then type messages in either terminal; `/quit` leaves. Each successful key
+exchange refills the key file, so it does not run out.
+
+To put an **eavesdropper** between them, start Bob on other ports and run Eve:
+
+```sh
+go run ./cmd/qkd listen  -psk bob.psk -quantum :9100 -classical :9101
+go run ./cmd/qkd eve     -attack intercept            # listens on :9000/:9001, forwards to :9100/:9101
+go run ./cmd/qkd connect -psk alice.psk
+```
+
+For two computers, use `-quantum host:port -classical host:port` on `connect`.
+`-insecure-no-auth` skips the key file; use it only for experiments.
+
+## Commands and flags
+
+Run `go run ./cmd/qkd <command> -h` for all flags. The main ones:
 
 | Flag | Commands | Meaning |
 | --- | --- | --- |
-| `-quantum` | listen, connect | Address of the quantum channel (default `:9000` / `127.0.0.1:9000`) |
-| `-classical` | listen, connect | Address of the classical channel (default `:9001` / `127.0.0.1:9001`) |
-| `-photons` | connect, demo | How many photons Alice sends (default 4096) |
-| `-noise` | connect, demo | Chance (0–1) that the channel flips a photon |
-| `-eve` | connect, demo | Add a spy doing an intercept-resend attack |
-| `-sample` | connect, demo | Share of bits used to check the error rate (default 0.25) |
-| `-max-qber` | connect, demo | Highest accepted error rate (default 0.11) |
-| `-timeout` | connect | How long to wait for the peer (default 30s) |
-| `-show-key` | listen, connect | Print the key (for learning only) |
-| `-v` / `-q` | all / listen, connect | More logs / fewer logs |
+| `-psk FILE` | listen, connect | pre-shared key pool |
+| `-photons N` | connect, demo | photons Alice sends (default 131072) |
+| `-km`, `-loss` | connect, demo | fiber length and loss (dB/km, default 0.2) |
+| `-noise P` | connect, demo | chance the fiber flips a photon |
+| `-efficiency`, `-dark` | listen, demo | detector efficiency and dark counts |
+| `-max-qber`, `-eps-sec`, `-eps-cor` | listen, connect | security parameters (defaults 5%, 1e-10, 1e-15) |
+| `-cipher aes\|otp` | listen, connect, demo | message encryption |
+| `-attack`, `-fraction`, `-tamper` | eve, demo | spy behavior |
 
-## How it works
+## How it works (short version)
 
-Each peer opens two connections:
+1. Alice sends photons, each with a random bit in a random basis.
+2. Bob measures each in a random basis. Same basis → same bit; different basis →
+   random bit.
+3. They reveal their bases in public and keep the bits where the bases matched.
+   Bits from one basis make the key, bits from the other basis are used as a test.
+4. They compare all test bits in public. If more than 5% differ (a spy
+   disturbs photons and causes about 25%), they stop.
+5. Cascade error correction fixes the remaining differences; a universal hash
+   confirms both keys match.
+6. Privacy amplification (random Toeplitz hash) removes everything a spy could
+   know. The key length comes from the finite-key formula of Tomamichel et al.
+   (2012).
+7. Both peers tag the whole public conversation with Wegman–Carter
+   authentication, using the pre-shared key.
 
-- **Quantum channel**: carries the simulated photons (Alice → Bob).
-- **Classical channel**: carries normal public messages: the protocol steps and,
-  later, the encrypted chat.
-
-The key exchange has these steps:
-
-1. **Send photons.** Alice picks a random bit and a random *basis* for each
-   photon. There are two bases: `+` (0° = 0, 90° = 1) and `x` (45° = 0,
-   135° = 1). She sends the photons.
-2. **Measure.** Bob measures each photon in a random basis. If he picks the same
-   basis as Alice, he gets her bit. If not, he gets a random bit.
-3. **Sifting.** Bob tells Alice his bases (not his results) in public. Alice
-   says which positions used the same basis. Both keep only those bits (about
-   half).
-4. **Error check.** They compare a random 25% of the kept bits in public and
-   throw those away. The share of differences is the *error rate* (QBER). A
-   spy who measures photons changes them, which causes about 25% errors. If the
-   error rate is above 11%, they stop and throw everything away.
-5. **Error correction (Cascade).** Some errors come from noise. Bob asks Alice
-   for the parity (XOR) of groups of bits and uses binary search to find and fix
-   his wrong bits.
-6. **Check.** Alice sends a short hash of her bits. Bob checks that his bits
-   give the same hash.
-7. **Privacy amplification.** Every bit shown in public may help a spy. The
-   program counts these bits, estimates how many truly secret bits are left,
-   and compresses the bits into a 256-bit key with SHA-256. If fewer than 256
-   secret bits are left, it stops and asks for more photons.
-
-After this, chat messages are encrypted with **AES-256-GCM** using the key.
-Each message has a counter, so changed, repeated or reordered messages are
-rejected.
+Details and formulas: [DESIGN.md](DESIGN.md).
 
 ## Project layout
 
 ```
-cmd/qkd/          command-line program (listen, connect, demo)
-internal/qkd/     the protocol
-  photon.go       photons, bases, measurement, channel noise and spy
-  session.go      BB84 steps, privacy amplification, encrypted chat
-  cascade.go      Cascade error correction
-  wire.go         message format on the connections (JSON lines)
-  net.go          opening the TCP connections
-pkg/logger/       simple loggers
+cmd/qkd/            command-line program
+internal/qkd/       protocol (photons, sessions, Cascade, finite-key bound, Eve)
+internal/uhash/     Toeplitz hashing and polynomial (Wegman–Carter) tags
+internal/otp/       one-time-pad messaging
+internal/psk/       pre-shared key pool
+internal/network/   trusted-relay network
+internal/bitutil/   bit packing
+pkg/logger/         loggers
 ```
 
 ## Tests
 
 ```sh
 go test ./...
-go test -race ./...   # also checks for data races
+go test -race ./...
+go test -run=^$ -fuzz=FuzzPeerInput -fuzztime=30s ./internal/qkd/
 ```
+
+The tests check, among others: the Malus law and attack error rates, the key
+length formula against an independent calculation, the Toeplitz hash against its
+definition and its collision probability, detection of eavesdroppers and of
+tampering, and fuzzing of the protocol input.
+
+## Contributing
+
+Reviews from people who know QKD are especially welcome; see the list of known
+limitations in [DESIGN.md](DESIGN.md#9-known-limitations).
 
 ## License
 

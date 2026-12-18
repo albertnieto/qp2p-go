@@ -4,96 +4,145 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"sort"
 	"sync"
+	"time"
 
+	"github.com/albertnieto/qp2p-go/internal/bitutil"
+	"github.com/albertnieto/qp2p-go/internal/otp"
+	"github.com/albertnieto/qp2p-go/internal/psk"
+	"github.com/albertnieto/qp2p-go/internal/uhash"
 	"github.com/albertnieto/qp2p-go/pkg/logger"
 )
 
 // Default settings.
 const (
-	DefaultPhotons        = 4096
-	DefaultSampleFraction = 0.25
-	// DefaultMaxQBER is the highest error rate that is accepted. Above about
-	// 11% BB84 can no longer guarantee a secret key.
-	DefaultMaxQBER = 0.11
-
-	// KeySize is the size in bytes of the final shared key (AES-256).
-	KeySize = 32
-
-	verifyHashBits = 64  // bits leaked by the final key check
-	safetyMargin   = 64  // extra bits removed for safety
-	minSecureBits  = 256 // we need at least this many secret bits for the key
+	DefaultPhotons       = 1 << 17
+	DefaultTestBasisProb = 0.3
+	DefaultTimeout       = 2 * time.Minute
+	DefaultMaxPhotons    = 1 << 22
+	// MaxChatMessage is the largest chat message accepted.
+	MaxChatMessage = 1 << 20
 )
 
-var (
-	// ErrEavesdropperDetected means the error rate was too high: someone may
-	// be listening on the quantum channel. No key is created.
-	ErrEavesdropperDetected = errors.New("error rate too high: possible eavesdropper, key discarded")
-	// ErrKeyMismatch means the keys were still different after error correction.
-	ErrKeyMismatch = errors.New("keys do not match after error correction")
-	// ErrNotEnoughKey means too few secret bits were left to build a key.
-	ErrNotEnoughKey = errors.New("not enough secret bits left to build a key (try more photons)")
+// authKeyBytes is the pre-shared key used per session: the hash point r and
+// one fresh mask s for each of the two transcript tags.
+const authKeyBytes = 3 * uhash.TagSize
+
+// Cipher selects how application messages are encrypted after the key
+// exchange.
+type Cipher string
+
+const (
+	// CipherAES uses AES-256-GCM with the first 32 bytes of the key
+	// (computationally secure, needs very little key).
+	CipherAES Cipher = "aes"
+	// CipherOTP uses a one-time pad with Wegman–Carter authentication
+	// (information-theoretically secure, uses one key byte per message byte
+	// plus 16 bytes per message).
+	CipherOTP Cipher = "otp"
 )
 
-// Config holds the settings for a key exchange.
+// Config holds the settings for one side of a key exchange.
 type Config struct {
-	// Photons is how many photons Alice sends. Only used by Alice.
+	// Photons is how many photons Alice sends (Alice only).
 	Photons int
-	// SampleFraction is the share of sifted bits that are compared in public
-	// to estimate the error rate. Only used by Alice.
-	SampleFraction float64
-	// MaxQBER is the highest error rate accepted. Only used by Alice, who
-	// tells Bob the decision.
-	MaxQBER float64
-	// Channel simulates noise and an eavesdropper on the quantum channel.
-	// Only used by Alice, because she is the one sending photons.
+	// TestBasisProb is the chance of choosing the test basis for each photon.
+	TestBasisProb float64
+	// Security holds Q_tol, ε_sec and ε_cor. Alice proposes them; Bob
+	// rejects proposals weaker than his own values.
+	Security SecurityParams
+	// Channel describes the fiber (Alice only, since she sends).
 	Channel ChannelOptions
+	// Detector describes Bob's detectors (Bob only).
+	Detector DetectorOptions
+	// PSK is the pre-shared key pool used to authenticate the classical
+	// channel. Required unless NoAuth is set.
+	PSK *psk.Pool
+	// NoAuth turns authentication off. This is insecure: a
+	// man-in-the-middle on the classical channel can read everything.
+	NoAuth bool
+	// Cipher selects the application encryption (default CipherAES).
+	Cipher Cipher
+	// Timeout limits how long to wait for each message (default 2 minutes).
+	Timeout time.Duration
+	// MaxPhotons is the most photons Bob accepts in one session.
+	MaxPhotons int
 }
 
 func (c Config) withDefaults() Config {
 	if c.Photons == 0 {
 		c.Photons = DefaultPhotons
 	}
-	if c.SampleFraction == 0 {
-		c.SampleFraction = DefaultSampleFraction
+	if c.TestBasisProb == 0 {
+		c.TestBasisProb = DefaultTestBasisProb
 	}
-	if c.MaxQBER == 0 {
-		c.MaxQBER = DefaultMaxQBER
+	if c.Cipher == "" {
+		c.Cipher = CipherAES
 	}
+	if c.Timeout == 0 {
+		c.Timeout = DefaultTimeout
+	}
+	if c.MaxPhotons == 0 {
+		c.MaxPhotons = DefaultMaxPhotons
+	}
+	c.Security = c.Security.withDefaults()
+	c.Detector = c.Detector.withDefaults()
 	return c
 }
 
 func (c Config) validate() error {
-	if c.Photons < 1 {
-		return fmt.Errorf("photons must be positive, got %d", c.Photons)
+	if c.Photons < 1 || c.Photons > c.MaxPhotons {
+		return fmt.Errorf("photons must be between 1 and %d, got %d", c.MaxPhotons, c.Photons)
 	}
-	if c.SampleFraction <= 0 || c.SampleFraction >= 1 {
-		return fmt.Errorf("sample fraction must be between 0 and 1, got %v", c.SampleFraction)
+	if !(c.TestBasisProb > 0 && c.TestBasisProb < 1) {
+		return fmt.Errorf("test basis probability must be between 0 and 1, got %v", c.TestBasisProb)
 	}
-	if c.MaxQBER <= 0 || c.MaxQBER >= 0.5 {
-		return fmt.Errorf("max QBER must be between 0 and 0.5, got %v", c.MaxQBER)
+	if c.Cipher != CipherAES && c.Cipher != CipherOTP {
+		return fmt.Errorf("unknown cipher %q (use aes or otp)", c.Cipher)
 	}
-	return c.Channel.Validate()
+	if c.PSK == nil && !c.NoAuth {
+		return errors.New("authentication needs a pre-shared key pool (or explicitly turn authentication off for an insecure test)")
+	}
+	if err := c.Security.validate(); err != nil {
+		return err
+	}
+	if err := c.Channel.Validate(); err != nil {
+		return err
+	}
+	return c.Detector.Validate()
+}
+
+func (c Config) minKeyBits() int {
+	n := 32
+	if c.Cipher == CipherOTP {
+		n = otp.MinMaterial
+	}
+	if !c.NoAuth {
+		n += authKeyBytes
+	}
+	return 8 * n
 }
 
 // Stats describes what happened during the key exchange.
 type Stats struct {
-	Photons    int     // photons sent
-	Sifted     int     // bits where Alice and Bob used the same basis
-	Sampled    int     // bits compared in public (then thrown away)
-	Errors     int     // differences found in the sample
-	QBER       float64 // quantum bit error rate measured on the sample
-	RawKeyBits int     // bits left after removing the sample
-	Corrected  int     // bits fixed by error correction (Bob's side only)
-	Leaked     int     // bits revealed in public during error correction and checks
-	SecureBits int     // estimated secret bits left after removing all leaks
+	Photons       int     // time slots (photons sent)
+	Detected      int     // slots where Bob's detectors clicked
+	RawKeyBits    int     // n: detected, both used the key basis
+	TestBits      int     // k: detected, both used the test basis
+	TestErrors    int     // differences among the test bits
+	QBER          float64 // λ = TestErrors / TestBits
+	Margin        float64 // μ, the statistical margin
+	Corrected     int     // bits fixed by Cascade (Bob only)
+	LeakEC        int     // parity bits revealed by Cascade
+	VerifyBits    int     // length of the key check hash
+	SecretBits    int     // ℓ, length of the key after privacy amplification
+	PSKUsed       int     // pre-shared key bytes used (and later replaced)
+	KeyBytes      int     // key bytes left for the application
+	Authenticated bool    // the classical channel was authenticated
 }
 
 // Role says which side of the protocol a session played.
@@ -118,355 +167,164 @@ func (r Role) peer() Role {
 	return RoleAlice
 }
 
-// Session is an established QKD session: a shared key plus an encrypted
-// chat over the classical channel.
+// Session is an established QKD session: a shared secret key plus an
+// encrypted message channel over the classical connection.
 type Session struct {
-	Role  Role
-	Stats Stats
+	Role   Role
+	Stats  Stats
+	Cipher Cipher
 
 	key       []byte
 	quantum   io.Closer
 	classical io.Closer
 	w         *wire
-	aead      cipher.AEAD
 
+	aead    cipher.AEAD
+	otp     *otp.Channel
 	sendMu  sync.Mutex
 	sendSeq uint64
+	recvMu  sync.Mutex
 	recvSeq uint64
 }
 
-// Key returns a copy of the shared 256-bit key.
+// Key returns a copy of the shared key material available to the
+// application (after the bytes used to refill the pre-shared key pool).
 func (s *Session) Key() []byte { return append([]byte(nil), s.key...) }
 
-// Initiate runs the Alice side of BB84 over the given quantum and classical
-// connections. On success both peers hold the same key.
+// Initiate runs the Alice side of the protocol over the given quantum and
+// classical connections.
 func Initiate(quantum, classical io.ReadWriteCloser, cfg Config) (*Session, error) {
+	return start(RoleAlice, quantum, classical, cfg)
+}
+
+// Accept runs the Bob side of the protocol over the given quantum and
+// classical connections.
+func Accept(quantum, classical io.ReadWriteCloser, cfg Config) (*Session, error) {
+	return start(RoleBob, quantum, classical, cfg)
+}
+
+func start(role Role, quantum, classical io.ReadWriteCloser, cfg Config) (*Session, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	s := &Session{Role: RoleAlice, quantum: quantum, classical: classical, w: newWire(classical)}
-	if err := s.runAlice(newWire(quantum), cfg); err != nil {
+	s := &Session{Role: role, Cipher: cfg.Cipher, quantum: quantum, classical: classical,
+		w: newWire(classical, role, cfg.Timeout)}
+	qw := newWire(quantum, role, cfg.Timeout)
+	var err error
+	if role == RoleAlice {
+		err = s.runAlice(qw, cfg)
+	} else {
+		err = s.runBob(qw, cfg)
+	}
+	if err != nil {
 		s.w.abort(err)
 		return nil, err
 	}
-	if err := s.initCipher(); err != nil {
-		return nil, err
-	}
+	// Chat messages may wait for the user: no read timeout from now on.
+	s.w.timeout = 0
 	return s, nil
 }
 
-// Accept runs the Bob side of BB84 over the given quantum and classical
-// connections. On success both peers hold the same key.
-func Accept(quantum, classical io.ReadWriteCloser) (*Session, error) {
-	s := &Session{Role: RoleBob, quantum: quantum, classical: classical, w: newWire(classical)}
-	if err := s.runBob(newWire(quantum)); err != nil {
-		s.w.abort(err)
-		return nil, err
+type authKey struct{ r, sAlice, sBob []byte }
+
+func takeAuthKey(cfg Config, peerID string, pos uint64) (authKey, error) {
+	if cfg.NoAuth {
+		return authKey{}, nil
 	}
-	if err := s.initCipher(); err != nil {
-		return nil, err
+	if peerID != cfg.PSK.ID() {
+		return authKey{}, fmt.Errorf("%w: the peers have different pre-shared key pools", ErrIncompatible)
 	}
-	return s, nil
+	b, err := cfg.PSK.Take(pos, authKeyBytes)
+	if err != nil {
+		return authKey{}, err
+	}
+	return authKey{b[:16], b[16:32], b[32:48]}, nil
 }
 
-func (s *Session) runAlice(qw *wire, cfg Config) error {
-	cw := s.w
-	n := cfg.Photons
-	s.Stats.Photons = n
-
-	// 1. Pick random bits and bases, prepare photons and send them.
-	bits := randomBits(n)
-	bases := randomBases(n)
-	photons := make([]Photon, n)
-	for i := range photons {
-		photons[i] = Prepare(bits[i], bases[i])
+func helloFor(cfg Config) message {
+	m := message{Type: msgHello, Version: ProtocolVersion, Auth: !cfg.NoAuth, Cipher: string(cfg.Cipher),
+		MaxQBER: cfg.Security.MaxQBER, EpsSec: cfg.Security.EpsSec, EpsCor: cfg.Security.EpsCor}
+	if !cfg.NoAuth {
+		m.PSKID = cfg.PSK.ID()
+		m.PSKPos = cfg.PSK.Position()
 	}
-	logger.Info.Printf("[Alice] sending %d photons over the quantum channel", n)
-	if cfg.Channel.Eavesdropper {
-		logger.Warning.Printf("[Alice] simulation: an eavesdropper is on the quantum channel")
-	}
-	if err := qw.send(message{Type: msgPhotons, Photons: cfg.Channel.Transmit(photons)}); err != nil {
-		return fmt.Errorf("sending photons: %w", err)
-	}
-
-	// 2. Sifting: keep only positions where both used the same basis.
-	m, err := cw.expect(msgBases)
-	if err != nil {
-		return err
-	}
-	if len(m.Bases) != n {
-		return fmt.Errorf("protocol error: got %d bases, expected %d", len(m.Bases), n)
-	}
-	keep := make([]bool, n)
-	var sifted []uint8
-	for i := range keep {
-		keep[i] = bases[i] == m.Bases[i]
-		if keep[i] {
-			sifted = append(sifted, bits[i])
-		}
-	}
-	if err := cw.send(message{Type: msgSift, Keep: keep}); err != nil {
-		return err
-	}
-	s.Stats.Sifted = len(sifted)
-	logger.Info.Printf("[Alice] sifting: kept %d of %d bits (same basis)", len(sifted), n)
-
-	// 3. Estimate the error rate on a random sample.
-	sample := chooseSample(len(sifted), cfg.SampleFraction)
-	if len(sample) == 0 || len(sample) >= len(sifted) {
-		// Bob is waiting for the sample, so tell him why we stop.
-		_ = cw.send(message{Type: msgAbort, Error: ErrNotEnoughKey.Error()})
-		return ErrNotEnoughKey
-	}
-	if err := cw.send(message{Type: msgSample, Indices: sample, Bits: pick(sifted, sample)}); err != nil {
-		return err
-	}
-	m, err = cw.expect(msgSampleBits)
-	if err != nil {
-		return err
-	}
-	if len(m.Bits) != len(sample) {
-		return fmt.Errorf("protocol error: got %d sample bits, expected %d", len(m.Bits), len(sample))
-	}
-	s.setQBER(pick(sifted, sample), m.Bits)
-	ok := s.Stats.QBER <= cfg.MaxQBER
-	if err := cw.send(message{Type: msgQBERResult, QBER: s.Stats.QBER, OK: ok}); err != nil {
-		return err
-	}
-	logger.Info.Printf("[Alice] error rate on %d sample bits: %.2f%%", len(sample), 100*s.Stats.QBER)
-	if !ok {
-		return ErrEavesdropperDetected
-	}
-	raw := remove(sifted, sample)
-	s.Stats.RawKeyBits = len(raw)
-
-	// 4. Error correction: answer Bob's parity questions.
-	leaked, err := cascadeServe(cw, raw)
-	if err != nil {
-		return fmt.Errorf("error correction: %w", err)
-	}
-	s.Stats.Leaked = leaked
-
-	// 5. Check that both keys are now equal.
-	if err := cw.send(message{Type: msgVerify, Hash: verifyHash(raw)}); err != nil {
-		return err
-	}
-	m, err = cw.expect(msgVerifyReply)
-	if err != nil {
-		return err
-	}
-	if !m.OK {
-		return ErrKeyMismatch
-	}
-	return s.finish(raw)
+	return m
 }
 
-func (s *Session) runBob(qw *wire) error {
-	cw := s.w
-
-	// 1. Receive photons and measure each one in a random basis.
-	m, err := qw.expect(msgPhotons)
-	if err != nil {
-		return fmt.Errorf("receiving photons: %w", err)
+func checkHello(m message, cfg Config) error {
+	if m.Version != ProtocolVersion {
+		return fmt.Errorf("%w: protocol version %d, we use %d", ErrIncompatible, m.Version, ProtocolVersion)
 	}
-	n := len(m.Photons)
-	if n == 0 {
-		return errors.New("protocol error: no photons received")
+	if m.Auth != !cfg.NoAuth {
+		return fmt.Errorf("%w: one peer has authentication turned off", ErrIncompatible)
 	}
-	s.Stats.Photons = n
-	bases := randomBases(n)
-	bits := make([]uint8, n)
-	for i, p := range m.Photons {
-		if !p.valid() {
-			return fmt.Errorf("protocol error: invalid photon polarization %d", p)
-		}
-		bits[i] = Measure(p, bases[i])
+	if m.Cipher != string(cfg.Cipher) {
+		return fmt.Errorf("%w: cipher %q, we use %q", ErrIncompatible, m.Cipher, cfg.Cipher)
 	}
-	logger.Info.Printf("[Bob] measured %d photons in random bases", n)
-
-	// 2. Sifting.
-	if err := cw.send(message{Type: msgBases, Bases: bases}); err != nil {
-		return err
-	}
-	m, err = cw.expect(msgSift)
-	if err != nil {
-		return err
-	}
-	if len(m.Keep) != n {
-		return fmt.Errorf("protocol error: got %d sift flags, expected %d", len(m.Keep), n)
-	}
-	var sifted []uint8
-	for i, k := range m.Keep {
-		if k {
-			sifted = append(sifted, bits[i])
-		}
-	}
-	s.Stats.Sifted = len(sifted)
-	logger.Info.Printf("[Bob] sifting: kept %d of %d bits (same basis)", len(sifted), n)
-
-	// 3. Error-rate check.
-	m, err = cw.expect(msgSample)
-	if err != nil {
-		return err
-	}
-	sample := m.Indices
-	if len(m.Bits) != len(sample) || !validSample(sample, len(sifted)) {
-		return errors.New("protocol error: invalid sample")
-	}
-	mine := pick(sifted, sample)
-	if err := cw.send(message{Type: msgSampleBits, Bits: mine}); err != nil {
-		return err
-	}
-	s.setQBER(m.Bits, mine)
-	m, err = cw.expect(msgQBERResult)
-	if err != nil {
-		return err
-	}
-	logger.Info.Printf("[Bob] error rate on %d sample bits: %.2f%%", len(sample), 100*s.Stats.QBER)
-	if !m.OK {
-		return ErrEavesdropperDetected
-	}
-	raw := remove(sifted, sample)
-	s.Stats.RawKeyBits = len(raw)
-
-	// 4. Error correction (Bob fixes his bits to match Alice's).
-	corrected, leaked, err := cascadeCorrect(cw, raw, s.Stats.QBER)
-	if err != nil {
-		return fmt.Errorf("error correction: %w", err)
-	}
-	s.Stats.Corrected = corrected
-	s.Stats.Leaked = leaked
-	logger.Info.Printf("[Bob] error correction fixed %d bits (%d parity bits revealed)", corrected, leaked)
-
-	// 5. Verify.
-	m, err = cw.expect(msgVerify)
-	if err != nil {
-		return err
-	}
-	ok := bytes.Equal(m.Hash, verifyHash(raw))
-	if err := cw.send(message{Type: msgVerifyReply, OK: ok}); err != nil {
-		return err
-	}
-	if !ok {
-		return ErrKeyMismatch
-	}
-	return s.finish(raw)
-}
-
-func (s *Session) setQBER(a, b []uint8) {
-	errs := 0
-	for i := range a {
-		if a[i] != b[i] {
-			errs++
-		}
-	}
-	s.Stats.Sampled = len(a)
-	s.Stats.Errors = errs
-	s.Stats.QBER = float64(errs) / float64(len(a))
-}
-
-// finish performs privacy amplification: it estimates how many bits are
-// still secret and compresses the raw key into a 256-bit key.
-func (s *Session) finish(raw []uint8) error {
-	s.Stats.Leaked += verifyHashBits
-	n := len(raw)
-	// Bits a spy could know: information related to the measured error
-	// rate (n * h(QBER)) plus everything revealed in public.
-	unknown := n - int(math.Ceil(float64(n)*binaryEntropy(s.Stats.QBER))) - s.Stats.Leaked - safetyMargin
-	if unknown < 0 {
-		unknown = 0
-	}
-	s.Stats.SecureBits = unknown
-	if unknown < minSecureBits {
-		return fmt.Errorf("%w: only %d secret bits, need %d", ErrNotEnoughKey, unknown, minSecureBits)
-	}
-	h := sha256.New()
-	h.Write([]byte("qp2p-go/qkd/key/v1"))
-	h.Write(packBits(raw))
-	s.key = h.Sum(nil)
-	logger.Info.Printf("[%s] shared %d-bit key ready (%d secret bits before compression)", s.Role, KeySize*8, unknown)
 	return nil
 }
 
-func (s *Session) initCipher() error {
-	block, err := aes.NewCipher(s.key)
-	if err != nil {
-		return err
+func encodePhotons(ps []Photon) []byte {
+	out := make([]byte, 2*len(ps))
+	for i, p := range ps {
+		binary.BigEndian.PutUint16(out[2*i:], uint16(p))
 	}
-	s.aead, err = cipher.NewGCM(block)
-	return err
+	return out
 }
 
-func chatAAD(sender Role, seq uint64) []byte {
-	ad := make([]byte, 9)
-	ad[0] = byte(sender)
-	binary.BigEndian.PutUint64(ad[1:], seq)
-	return ad
-}
-
-// Send encrypts text with the shared key (AES-256-GCM) and sends it over the
-// classical channel. It is safe to call from several goroutines.
-func (s *Session) Send(text string) error {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	s.sendSeq++
-	nonce := randomBytes(s.aead.NonceSize())
-	ct := s.aead.Seal(nil, nonce, []byte(text), chatAAD(s.Role, s.sendSeq))
-	return s.w.send(message{Type: msgChat, Seq: s.sendSeq, Nonce: nonce, Ciphertext: ct})
-}
-
-// Receive waits for the next chat message and decrypts it. Messages that were
-// changed, replayed or reordered are rejected. It returns io.EOF when the
-// peer closes the connection. Call it from one goroutine only.
-func (s *Session) Receive() (string, error) {
-	m, err := s.w.expect(msgChat)
-	if err != nil {
-		return "", err
+func decodePhotons(b []byte, n int) ([]Photon, error) {
+	if len(b) != 2*n {
+		return nil, protocolErrorf("photon data has %d bytes, expected %d", len(b), 2*n)
 	}
-	if m.Seq != s.recvSeq+1 {
-		return "", fmt.Errorf("message out of order: got #%d, expected #%d", m.Seq, s.recvSeq+1)
-	}
-	if len(m.Nonce) != s.aead.NonceSize() {
-		return "", errors.New("invalid message nonce")
-	}
-	pt, err := s.aead.Open(nil, m.Nonce, m.Ciphertext, chatAAD(s.Role.peer(), m.Seq))
-	if err != nil {
-		return "", errors.New("message failed authentication (wrong key or tampered)")
-	}
-	s.recvSeq = m.Seq
-	return string(pt), nil
-}
-
-// Close closes both channels.
-func (s *Session) Close() error {
-	err1 := s.classical.Close()
-	err2 := s.quantum.Close()
-	return errors.Join(err1, err2)
-}
-
-// --- helpers ---
-
-func chooseSample(n int, fraction float64) []int {
-	k := int(math.Ceil(float64(n) * fraction))
-	if k > n {
-		k = n
-	}
-	idx := randomPerm(n)[:k]
-	sort.Ints(idx)
-	return idx
-}
-
-func validSample(idx []int, n int) bool {
-	if len(idx) == 0 || len(idx) >= n {
-		return false
-	}
-	for i, v := range idx {
-		if v < 0 || v >= n || (i > 0 && v <= idx[i-1]) {
-			return false
+	out := make([]Photon, n)
+	for i := range out {
+		out[i] = Photon(binary.BigEndian.Uint16(b[2*i:]))
+		if !out[i].valid() {
+			return nil, protocolErrorf("invalid photon polarization %d", out[i])
 		}
 	}
-	return true
+	return out, nil
+}
+
+func unpack(b []byte, n int, what string) ([]uint8, error) {
+	bits, err := bitutil.Unpack(b, n)
+	if err != nil {
+		return nil, protocolErrorf("%s: %v", what, err)
+	}
+	return bits, nil
+}
+
+func basesFromBits(bits []uint8) []Basis {
+	out := make([]Basis, len(bits))
+	for i, b := range bits {
+		out[i] = Basis(b)
+	}
+	return out
+}
+
+func basesToBits(bases []Basis) []uint8 {
+	out := make([]uint8, len(bases))
+	for i, b := range bases {
+		out[i] = uint8(b)
+	}
+	return out
+}
+
+// sift returns the positions where Bob detected a photon and both used the
+// key basis, and where both used the test basis.
+func sift(alice, bob []Basis, detected []uint8) (keyIdx, testIdx []int) {
+	for i := range alice {
+		if detected[i] == 0 || alice[i] != bob[i] {
+			continue
+		}
+		if alice[i] == KeyBasis {
+			keyIdx = append(keyIdx, i)
+		} else {
+			testIdx = append(testIdx, i)
+		}
+	}
+	return keyIdx, testIdx
 }
 
 func pick(bits []uint8, idx []int) []uint8 {
@@ -477,39 +335,482 @@ func pick(bits []uint8, idx []int) []uint8 {
 	return out
 }
 
-// remove returns bits without the positions in idx (idx must be sorted).
-func remove(bits []uint8, idx []int) []uint8 {
-	out := make([]uint8, 0, len(bits)-len(idx))
-	j := 0
-	for i, b := range bits {
-		if j < len(idx) && idx[j] == i {
-			j++
-			continue
+func (s *Session) recordSifting(n, detected int, keyIdx, testIdx []int) {
+	s.Stats.Photons = n
+	s.Stats.Detected = detected
+	s.Stats.RawKeyBits = len(keyIdx)
+	s.Stats.TestBits = len(testIdx)
+}
+
+func (s *Session) recordTest(a, b []uint8, sec SecurityParams) {
+	errs := 0
+	for i := range a {
+		if a[i] != b[i] {
+			errs++
 		}
-		out = append(out, b)
 	}
-	return out
-}
-
-func packBits(bits []uint8) []byte {
-	out := make([]byte, (len(bits)+7)/8)
-	for i, b := range bits {
-		out[i/8] |= (b & 1) << (7 - i%8)
+	s.Stats.TestErrors = errs
+	if len(a) > 0 {
+		s.Stats.QBER = float64(errs) / float64(len(a))
+		s.Stats.Margin = statisticalMargin(s.Stats.RawKeyBits, len(a), sec.EpsSec)
 	}
-	return out
 }
 
-func verifyHash(bits []uint8) []byte {
-	h := sha256.New()
-	h.Write([]byte("qp2p-go/qkd/verify/v1"))
-	h.Write(packBits(bits))
-	return h.Sum(nil)[:verifyHashBits/8]
+func (s *Session) runAlice(qw *wire, cfg Config) error {
+	cw := s.w
+	cw.startRecording()
+	sec := cfg.Security
+
+	// 1. Hello: versions, settings and pre-shared key position.
+	if err := cw.send(helloFor(cfg)); err != nil {
+		return err
+	}
+	m, err := cw.expect(msgHello)
+	if err != nil {
+		return err
+	}
+	if err := checkHello(m, cfg); err != nil {
+		return err
+	}
+	ak, err := takeAuthKey(cfg, m.PSKID, max(m.PSKPos, positionOf(cfg)))
+	if err != nil {
+		return err
+	}
+	// Bob waits for this before reading the quantum channel, so he hears
+	// about any problem with his hello.
+	if err := cw.send(message{Type: msgReady}); err != nil {
+		return err
+	}
+
+	// 2. Prepare random bits in random bases and send the photons.
+	n := cfg.Photons
+	bits := randomBits(n)
+	bases := randomBases(n, cfg.TestBasisProb)
+	photons := make([]Photon, n)
+	for i := range photons {
+		photons[i] = Prepare(bits[i], bases[i])
+	}
+	logger.Info.Printf("[Alice] sending %d photons over the quantum channel", n)
+	if err := qw.send(message{Type: msgPhotons, Count: n, Photons: encodePhotons(cfg.Channel.Transmit(photons))}); err != nil {
+		return fmt.Errorf("sending photons: %w", err)
+	}
+
+	// 3. Sifting: learn which slots Bob detected and his bases, reveal ours.
+	m, err = cw.expect(msgDetect)
+	if err != nil {
+		return err
+	}
+	if m.Count != n {
+		return protocolErrorf("detection report for %d slots, expected %d", m.Count, n)
+	}
+	detected, err := unpack(m.Detected, n, "detections")
+	if err != nil {
+		return err
+	}
+	bobBasisBits, err := unpack(m.Bases, n, "bases")
+	if err != nil {
+		return err
+	}
+	if err := cw.send(message{Type: msgBases, Count: n, Bases: bitutil.Pack(basesToBits(bases))}); err != nil {
+		return err
+	}
+	keyIdx, testIdx := sift(bases, basesFromBits(bobBasisBits), detected)
+	s.recordSifting(n, countOnes(detected), keyIdx, testIdx)
+	logger.Info.Printf("[Alice] sifting: %d detected, %d key bits, %d test bits", s.Stats.Detected, len(keyIdx), len(testIdx))
+	if len(keyIdx) == 0 || len(testIdx) == 0 {
+		return fmt.Errorf("%w: no key or test bits after sifting", ErrNotEnoughKey)
+	}
+
+	// 4. Parameter estimation on the test bits.
+	aliceTest := pick(bits, testIdx)
+	if err := cw.send(message{Type: msgTest, Count: len(testIdx), Bits: bitutil.Pack(aliceTest)}); err != nil {
+		return err
+	}
+	m, err = cw.expect(msgTest)
+	if err != nil {
+		return err
+	}
+	if m.Count != len(testIdx) {
+		return protocolErrorf("got %d test bits, expected %d", m.Count, len(testIdx))
+	}
+	bobTest, err := unpack(m.Bits, len(testIdx), "test bits")
+	if err != nil {
+		return err
+	}
+	s.recordTest(aliceTest, bobTest, sec)
+	logger.Info.Printf("[Alice] error rate on %d test bits: %.2f%% (tolerance %.2f%%)", len(testIdx), 100*s.Stats.QBER, 100*sec.MaxQBER)
+	if s.Stats.QBER > sec.MaxQBER {
+		return ErrEavesdropperDetected
+	}
+	raw := pick(bits, keyIdx)
+	if secretKeyLength(len(raw), len(testIdx), 0, sec) < cfg.minKeyBits() {
+		return fmt.Errorf("%w: even without error correction at most %d secret bits are possible, need %d",
+			ErrNotEnoughKey, secretKeyLength(len(raw), len(testIdx), 0, sec), cfg.minKeyBits())
+	}
+	if err := cw.send(message{Type: msgDecision, OK: true}); err != nil {
+		return err
+	}
+
+	// 5. Error correction: answer Bob's parity questions.
+	leak, err := cascadeServe(cw, raw, len(raw))
+	s.Stats.LeakEC = leak
+	if err != nil {
+		return fmt.Errorf("error correction: %w", err)
+	}
+
+	// 6. Key check with a random universal₂ (Toeplitz) hash.
+	t := verifyHashBits(sec.EpsCor)
+	s.Stats.VerifyBits = t
+	vseed := randomBits(uhash.ToeplitzSeedLen(len(raw), t))
+	vhash, err := uhash.Toeplitz(vseed, raw, t)
+	if err != nil {
+		return err
+	}
+	if err := cw.send(message{Type: msgVerify, Count: t, Seed: bitutil.Pack(vseed), Hash: bitutil.Pack(vhash)}); err != nil {
+		return err
+	}
+	m, err = cw.expect(msgVerifyReply)
+	if err != nil {
+		return err
+	}
+	if !m.OK {
+		return informed(ErrKeyMismatch)
+	}
+
+	// 7. Privacy amplification with a random Toeplitz matrix.
+	l := secretKeyLength(len(raw), len(testIdx), leak, sec)
+	if l < cfg.minKeyBits() {
+		return fmt.Errorf("%w: only %d secret bits left, need %d", ErrNotEnoughKey, l, cfg.minKeyBits())
+	}
+	pseed := randomBits(uhash.ToeplitzSeedLen(len(raw), l))
+	if err := cw.send(message{Type: msgPA, Length: l, Seed: bitutil.Pack(pseed)}); err != nil {
+		return err
+	}
+	key, err := uhash.Toeplitz(pseed, raw, l)
+	if err != nil {
+		return err
+	}
+	s.Stats.SecretBits = l
+
+	// 8. Authenticate the whole classical transcript.
+	if !cfg.NoAuth {
+		if err := cw.send(message{Type: msgAuth, Tag: uhash.Tag(ak.r, ak.sAlice, cw.snapshot())}); err != nil {
+			return err
+		}
+		t2 := cw.snapshot()
+		m, err = cw.expect(msgAuth)
+		if err != nil {
+			return err
+		}
+		if !uhash.Verify(ak.r, ak.sBob, t2, m.Tag) {
+			return ErrAuthFailed
+		}
+		if err := cw.send(message{Type: msgAuthOK, OK: true}); err != nil {
+			return err
+		}
+	}
+	cw.stopRecording()
+	return s.finish(key, cfg)
 }
 
-// binaryEntropy is h(p) = -p log2 p - (1-p) log2 (1-p).
-func binaryEntropy(p float64) float64 {
-	if p <= 0 || p >= 1 {
+func positionOf(cfg Config) uint64 {
+	if cfg.NoAuth {
 		return 0
 	}
-	return -p*math.Log2(p) - (1-p)*math.Log2(1-p)
+	return cfg.PSK.Position()
+}
+
+func countOnes(bits []uint8) int {
+	c := 0
+	for _, b := range bits {
+		c += int(b)
+	}
+	return c
+}
+
+func (s *Session) runBob(qw *wire, cfg Config) error {
+	cw := s.w
+	cw.startRecording()
+
+	// 1. Hello. Bob accepts Alice's security parameters only if they are at
+	// least as strict as his own.
+	m, err := cw.expect(msgHello)
+	if err != nil {
+		return err
+	}
+	if err := checkHello(m, cfg); err != nil {
+		return err
+	}
+	sec := SecurityParams{MaxQBER: m.MaxQBER, EpsSec: m.EpsSec, EpsCor: m.EpsCor}
+	if err := sec.validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrIncompatible, err)
+	}
+	if !sec.atLeastAsStrongAs(cfg.Security) {
+		return fmt.Errorf("%w: Alice's security parameters %+v are weaker than ours %+v", ErrIncompatible, sec, cfg.Security)
+	}
+	if !cfg.NoAuth && m.PSKID != cfg.PSK.ID() {
+		return fmt.Errorf("%w: the peers have different pre-shared key pools", ErrIncompatible)
+	}
+	alicePos := m.PSKPos
+	if err := cw.send(helloFor(cfg)); err != nil {
+		return err
+	}
+	ak, err := takeAuthKey(cfg, m.PSKID, max(alicePos, positionOf(cfg)))
+	if err != nil {
+		return err
+	}
+	if _, err := cw.expect(msgReady); err != nil {
+		return err
+	}
+
+	// 2. Receive and measure photons.
+	m, err = qw.expect(msgPhotons)
+	if err != nil {
+		return fmt.Errorf("receiving photons: %w", err)
+	}
+	n := m.Count
+	if n < 1 || n > cfg.MaxPhotons {
+		return protocolErrorf("%d photons (we accept 1 to %d)", n, cfg.MaxPhotons)
+	}
+	photons, err := decodePhotons(m.Photons, n)
+	if err != nil {
+		return err
+	}
+	bases := randomBases(n, cfg.TestBasisProb)
+	bits := make([]uint8, n)
+	detected := make([]uint8, n)
+	for i, p := range photons {
+		if b, ok := cfg.Detector.Detect(p, bases[i]); ok {
+			bits[i], detected[i] = b, 1
+		}
+	}
+	logger.Info.Printf("[Bob] measured %d time slots, %d detections", n, countOnes(detected))
+
+	// 3. Sifting.
+	if err := cw.send(message{Type: msgDetect, Count: n, Detected: bitutil.Pack(detected),
+		Bases: bitutil.Pack(basesToBits(bases))}); err != nil {
+		return err
+	}
+	m, err = cw.expect(msgBases)
+	if err != nil {
+		return err
+	}
+	if m.Count != n {
+		return protocolErrorf("got %d bases, expected %d", m.Count, n)
+	}
+	aliceBasisBits, err := unpack(m.Bases, n, "bases")
+	if err != nil {
+		return err
+	}
+	keyIdx, testIdx := sift(basesFromBits(aliceBasisBits), bases, detected)
+	s.recordSifting(n, countOnes(detected), keyIdx, testIdx)
+	logger.Info.Printf("[Bob] sifting: %d key bits, %d test bits", len(keyIdx), len(testIdx))
+
+	// 4. Parameter estimation.
+	m, err = cw.expect(msgTest)
+	if err != nil {
+		return err
+	}
+	if m.Count != len(testIdx) {
+		return protocolErrorf("got %d test bits, expected %d", m.Count, len(testIdx))
+	}
+	aliceTest, err := unpack(m.Bits, len(testIdx), "test bits")
+	if err != nil {
+		return err
+	}
+	bobTest := pick(bits, testIdx)
+	if err := cw.send(message{Type: msgTest, Count: len(bobTest), Bits: bitutil.Pack(bobTest)}); err != nil {
+		return err
+	}
+	s.recordTest(aliceTest, bobTest, sec)
+	logger.Info.Printf("[Bob] error rate on %d test bits: %.2f%%", len(testIdx), 100*s.Stats.QBER)
+	if _, err := cw.expect(msgDecision); err != nil {
+		return err
+	}
+	if s.Stats.QBER > sec.MaxQBER {
+		return protocolErrorf("Alice continued although the error rate is above the tolerance")
+	}
+
+	// 5. Error correction.
+	raw := pick(bits, keyIdx)
+	corrected, leak, err := cascadeCorrect(cw, raw, s.Stats.QBER)
+	s.Stats.Corrected, s.Stats.LeakEC = corrected, leak
+	if err != nil {
+		return fmt.Errorf("error correction: %w", err)
+	}
+	logger.Info.Printf("[Bob] error correction fixed %d bits (%d parity bits revealed)", corrected, leak)
+
+	// 6. Key check.
+	m, err = cw.expect(msgVerify)
+	if err != nil {
+		return err
+	}
+	t := verifyHashBits(sec.EpsCor)
+	s.Stats.VerifyBits = t
+	if m.Count != t {
+		return protocolErrorf("key check hash has %d bits, expected %d", m.Count, t)
+	}
+	vseed, err := unpack(m.Seed, uhash.ToeplitzSeedLen(len(raw), t), "key check seed")
+	if err != nil {
+		return err
+	}
+	vhash, err := unpack(m.Hash, t, "key check hash")
+	if err != nil {
+		return err
+	}
+	mine, err := uhash.Toeplitz(vseed, raw, t)
+	if err != nil {
+		return err
+	}
+	ok := bytes.Equal(mine, vhash)
+	if err := cw.send(message{Type: msgVerifyReply, OK: ok}); err != nil {
+		return err
+	}
+	if !ok {
+		return informed(ErrKeyMismatch)
+	}
+
+	// 7. Privacy amplification. Bob checks the length himself.
+	m, err = cw.expect(msgPA)
+	if err != nil {
+		return err
+	}
+	l := m.Length
+	if bound := secretKeyLength(len(raw), len(testIdx), leak, sec); l > bound || l%8 != 0 || l < cfg.minKeyBits() {
+		return protocolErrorf("key length %d not allowed (bound %d, minimum %d)", l, bound, cfg.minKeyBits())
+	}
+	pseed, err := unpack(m.Seed, uhash.ToeplitzSeedLen(len(raw), l), "privacy amplification seed")
+	if err != nil {
+		return err
+	}
+	key, err := uhash.Toeplitz(pseed, raw, l)
+	if err != nil {
+		return err
+	}
+	s.Stats.SecretBits = l
+
+	// 8. Authentication.
+	if !cfg.NoAuth {
+		t1 := cw.snapshot()
+		m, err = cw.expect(msgAuth)
+		if err != nil {
+			return err
+		}
+		if !uhash.Verify(ak.r, ak.sAlice, t1, m.Tag) {
+			return ErrAuthFailed
+		}
+		if err := cw.send(message{Type: msgAuth, Tag: uhash.Tag(ak.r, ak.sBob, cw.snapshot())}); err != nil {
+			return err
+		}
+		if _, err := cw.expect(msgAuthOK); err != nil {
+			return err
+		}
+	}
+	cw.stopRecording()
+	return s.finish(key, cfg)
+}
+
+// finish refills the pre-shared key pool and sets up message encryption.
+func (s *Session) finish(keyBits []uint8, cfg Config) error {
+	key := bitutil.Bytes(keyBits)
+	if !cfg.NoAuth {
+		if err := cfg.PSK.Append(key[:authKeyBytes]); err != nil {
+			return fmt.Errorf("refilling the pre-shared key pool: %w", err)
+		}
+		key = key[authKeyBytes:]
+		s.Stats.PSKUsed = authKeyBytes
+		s.Stats.Authenticated = true
+	}
+	s.key = key
+	s.Stats.KeyBytes = len(key)
+	switch cfg.Cipher {
+	case CipherOTP:
+		ch, err := otp.NewChannel(append([]byte(nil), key...), s.Role == RoleAlice)
+		if err != nil {
+			return err
+		}
+		s.otp = ch
+	default:
+		block, err := aes.NewCipher(key[:32])
+		if err != nil {
+			return err
+		}
+		if s.aead, err = cipher.NewGCM(block); err != nil {
+			return err
+		}
+	}
+	logger.Info.Printf("[%s] key exchange complete: %d secret bits", s.Role, s.Stats.SecretBits)
+	return nil
+}
+
+func chatAAD(sender Role, seq uint64) []byte {
+	ad := make([]byte, 9)
+	ad[0] = byte(sender)
+	binary.BigEndian.PutUint64(ad[1:], seq)
+	return ad
+}
+
+// Send encrypts data with the shared key and sends it over the classical
+// channel. It is safe to call from several goroutines.
+func (s *Session) Send(data []byte) error {
+	if len(data) > MaxChatMessage {
+		return fmt.Errorf("message too long (%d bytes, max %d)", len(data), MaxChatMessage)
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.otp != nil {
+		seq, ct, tag, err := s.otp.Seal(data)
+		if err != nil {
+			return err
+		}
+		return s.w.send(message{Type: msgChat, Seq: seq, Ciphertext: ct, Tag: tag})
+	}
+	s.sendSeq++
+	nonce := randomBytes(s.aead.NonceSize())
+	ct := s.aead.Seal(nil, nonce, data, chatAAD(s.Role, s.sendSeq))
+	return s.w.send(message{Type: msgChat, Seq: s.sendSeq, Nonce: nonce, Ciphertext: ct})
+}
+
+// Receive waits for the next message and decrypts it. Changed, replayed or
+// reordered messages are rejected. It returns io.EOF when the peer closes the
+// connection.
+func (s *Session) Receive() ([]byte, error) {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	m, err := s.w.expect(msgChat)
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Ciphertext) > MaxChatMessage+64 {
+		return nil, protocolErrorf("message too long")
+	}
+	if s.otp != nil {
+		return s.otp.Open(m.Seq, m.Ciphertext, m.Tag)
+	}
+	if m.Seq != s.recvSeq+1 {
+		return nil, fmt.Errorf("message out of order: got #%d, expected #%d", m.Seq, s.recvSeq+1)
+	}
+	if len(m.Nonce) != s.aead.NonceSize() {
+		return nil, protocolErrorf("invalid nonce")
+	}
+	pt, err := s.aead.Open(nil, m.Nonce, m.Ciphertext, chatAAD(s.Role.peer(), m.Seq))
+	if err != nil {
+		return nil, errors.New("message failed authentication (wrong key or tampered)")
+	}
+	s.recvSeq = m.Seq
+	return pt, nil
+}
+
+// SendCapacity returns how many bytes can still be sent in one message
+// (-1 means unlimited, for AES).
+func (s *Session) SendCapacity() int {
+	if s.otp != nil {
+		return s.otp.SendCapacity()
+	}
+	return -1
+}
+
+// Close closes both channels.
+func (s *Session) Close() error {
+	return errors.Join(s.classical.Close(), s.quantum.Close())
 }

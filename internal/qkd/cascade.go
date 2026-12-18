@@ -1,41 +1,78 @@
 package qkd
 
 import (
-	"fmt"
 	"math"
+
+	"github.com/albertnieto/qp2p-go/internal/bitutil"
 )
 
-// This file implements the Cascade error-correction protocol.
+// This file implements the Cascade error-correction protocol
+// (Brassard & Salvail, EUROCRYPT 1993).
 //
-// After sifting, Alice's and Bob's bits are almost the same, but a few bits
+// After sifting, Alice's and Bob's key bits are almost the same, but a few
 // differ because of noise. Cascade fixes Bob's bits so they match Alice's:
 //
-//  1. Bob splits the bits into blocks and asks Alice for the parity
-//     (the XOR of all bits) of each block.
-//  2. If a block's parity is different, the block has an odd number of
-//     errors. Bob finds one error with a binary search (asking for the parity
-//     of half the block each time) and flips it.
-//  3. This is repeated in several passes. Each pass shuffles the bits and
-//     uses bigger blocks (up to a limit). When a bit is fixed, blocks from
-//     other passes that contain it are checked again ("the cascade").
+//  1. In each pass, the bits are shuffled with a public random permutation
+//     and split into blocks. Bob asks Alice for the parity (XOR) of each block.
+//  2. A block whose parity differs has an odd number of errors. Bob finds one
+//     wrong bit with a binary search (asking for parities of half blocks) and
+//     flips it. Every bit found this way really is wrong.
+//  3. Flipping a bit changes the parity of the blocks containing it in all
+//     earlier passes, which can reveal more errors there ("the cascade").
+//     Bob keeps searching until every block of every pass so far matches.
 //
-// Every parity Alice reveals is public, so it leaks one bit of information
-// to a possible spy. Both sides count these leaked bits so the final key can
-// be shortened to remove that information (privacy amplification).
+// Bob searches all mismatched blocks at the same time, so a pass needs only
+// about log2(block size) round trips per round.
+//
+// Every parity Alice reveals is public. Both sides count these bits; the count
+// is leak_EC in the key-length formula.
 
 const (
-	// cascadePasses is the number of passes. 8 passes with a block size
-	// limit of n/4 left no errors in thousands of simulated runs, while
-	// revealing only slightly more bits than the classic 4 passes.
+	// cascadePasses: 8 passes with a block size limit of n/4 left no errors
+	// in thousands of simulated runs.
 	cascadePasses = 8
-	// cascadeMaxDiv limits the block size to n/cascadeMaxDiv, so every pass
+	// cascadeMaxDiv limits the block size to n/cascadeMaxDiv so every pass
 	// has several blocks.
 	cascadeMaxDiv = 4
 )
 
-func parityOf(bits []uint8, set []int) uint8 {
+// layout is one Cascade pass: a permutation split into blocks of size k.
+type layout struct {
+	order   []int
+	k       int
+	blockOf []int
+	alice   []uint8 // Alice's parity of each block (Bob only)
+}
+
+func newLayout(n, k int, seed []byte) layout {
+	var order []int
+	if len(seed) == 0 {
+		order = make([]int, n)
+		for i := range order {
+			order[i] = i
+		}
+	} else {
+		var s [32]byte
+		copy(s[:], seed)
+		order = seededPerm(n, s)
+	}
+	l := layout{order: order, k: k, blockOf: make([]int, n)}
+	for pos, idx := range order {
+		l.blockOf[idx] = pos / k
+	}
+	return l
+}
+
+func (l layout) numBlocks() int { return (len(l.order) + l.k - 1) / l.k }
+
+func (l layout) block(b int) []int {
+	start := b * l.k
+	return l.order[start:min(start+l.k, len(l.order))]
+}
+
+func parityOf(bits []uint8, idx []int) uint8 {
 	var p uint8
-	for _, i := range set {
+	for _, i := range idx {
 		p ^= bits[i]
 	}
 	return p
@@ -46,112 +83,99 @@ func initialBlockSize(qber float64, n int) int {
 	if qber < 0.01 {
 		qber = 0.01
 	}
-	k := int(math.Ceil(0.73 / qber))
-	if k < 4 {
-		k = 4
-	}
-	if k > n {
-		k = n
-	}
-	if k < 1 {
-		k = 1
-	}
-	return k
+	return max(min(int(math.Ceil(0.73/qber)), n), 1)
 }
 
 // cascadeServe is run by Alice. It answers Bob's parity questions until Bob
-// says he is done, and returns how many parity bits were revealed.
-func cascadeServe(w *wire, bits []uint8) (leaked int, err error) {
+// says he is done, and returns how many parity bits were revealed. It stops
+// with an error if Bob asks for more than maxLeak bits, since the key would
+// then have no secrecy left anyway.
+func cascadeServe(w *wire, bits []uint8, maxLeak int) (leaked int, err error) {
+	n := len(bits)
+	var passes []layout
 	for {
 		m, err := w.recv()
 		if err != nil {
 			return leaked, err
 		}
+		var reply []uint8
 		switch m.Type {
 		case msgECDone:
 			return leaked, nil
-		case msgParity:
-			reply := make([]uint8, len(m.Sets))
-			for i, set := range m.Sets {
-				for _, idx := range set {
-					if idx < 0 || idx >= len(bits) {
-						return leaked, fmt.Errorf("protocol error: parity index %d out of range", idx)
-					}
-				}
-				reply[i] = parityOf(bits, set)
+		case msgECPass:
+			if m.K < 1 || m.K > n || (len(m.Seed) != 0 && len(m.Seed) != 32) || len(passes) >= 64 {
+				return leaked, protocolErrorf("invalid error-correction pass")
 			}
-			leaked += len(m.Sets)
-			if err := w.send(message{Type: msgParityReply, Bits: reply}); err != nil {
-				return leaked, err
+			l := newLayout(n, m.K, m.Seed)
+			passes = append(passes, l)
+			for b := 0; b < l.numBlocks(); b++ {
+				reply = append(reply, parityOf(bits, l.block(b)))
+			}
+		case msgParity:
+			for _, r := range m.Ranges {
+				p, b, start, end := r[0], r[1], r[2], r[3]
+				if p < 0 || p >= len(passes) || b < 0 || b >= passes[p].numBlocks() {
+					return leaked, protocolErrorf("invalid parity request")
+				}
+				blk := passes[p].block(b)
+				if start < 0 || start >= end || end > len(blk) {
+					return leaked, protocolErrorf("invalid parity range")
+				}
+				reply = append(reply, parityOf(bits, blk[start:end]))
 			}
 		default:
-			return leaked, fmt.Errorf("protocol error: unexpected %q message during error correction", m.Type)
+			return leaked, protocolErrorf("unexpected %q message during error correction", m.Type)
+		}
+		leaked += len(reply)
+		if leaked > maxLeak {
+			return leaked, protocolErrorf("error correction revealed more than %d bits", maxLeak)
+		}
+		if err := w.send(message{Type: msgParityReply, Count: len(reply), Bits: bitutil.Pack(reply)}); err != nil {
+			return leaked, err
 		}
 	}
-}
-
-type cascadePass struct {
-	blocks      [][]int // positions in each block
-	blockOf     []int   // position -> block number
-	aliceParity []uint8 // Alice's parity for each block
 }
 
 // cascade is Bob's side of error correction.
 type cascade struct {
 	w         *wire
 	bits      []uint8 // Bob's bits, corrected in place
-	passes    []cascadePass
+	passes    []layout
 	leaked    int
 	corrected int
 }
 
 // cascadeCorrect is run by Bob. It changes bits in place so they match
-// Alice's, and returns the number of fixed bits and leaked parity bits.
+// Alice's, and returns the number of fixed bits and revealed parity bits.
 func cascadeCorrect(w *wire, bits []uint8, qber float64) (corrected, leaked int, err error) {
 	c := &cascade{w: w, bits: bits}
-	if err := c.run(qber); err != nil {
-		return c.corrected, c.leaked, err
+	err = c.run(qber)
+	if err == nil {
+		err = w.send(message{Type: msgECDone})
 	}
-	if err := w.send(message{Type: msgECDone}); err != nil {
-		return c.corrected, c.leaked, err
-	}
-	return c.corrected, c.leaked, nil
+	return c.corrected, c.leaked, err
 }
 
-func (c *cascade) ask(sets [][]int) ([]uint8, error) {
-	if err := c.w.send(message{Type: msgParity, Sets: sets}); err != nil {
-		return nil, err
-	}
+func (c *cascade) reply(count int) ([]uint8, error) {
 	m, err := c.w.expect(msgParityReply)
 	if err != nil {
 		return nil, err
 	}
-	if len(m.Bits) != len(sets) {
-		return nil, fmt.Errorf("protocol error: asked %d parities, got %d", len(sets), len(m.Bits))
+	if m.Count != count {
+		return nil, protocolErrorf("asked %d parities, got %d", count, m.Count)
 	}
-	c.leaked += len(sets)
-	return m.Bits, nil
+	bits, err := bitutil.Unpack(m.Bits, count)
+	if err != nil {
+		return nil, protocolErrorf("%v", err)
+	}
+	c.leaked += count
+	return bits, nil
 }
 
-// binarySearch finds one wrong bit in a block known to have an odd number of
-// errors.
-func (c *cascade) binarySearch(block []int) (int, error) {
-	for len(block) > 1 {
-		half := block[:len(block)/2]
-		p, err := c.ask([][]int{half})
-		if err != nil {
-			return 0, err
-		}
-		if parityOf(c.bits, half) != p[0] {
-			block = half
-		} else {
-			block = block[len(block)/2:]
-		}
-	}
-	return block[0], nil
+type search struct {
+	pass, block int
+	lo, hi      int // current range inside the block
 }
-
-type blockRef struct{ pass, block int }
 
 func (c *cascade) run(qber float64) error {
 	n := len(c.bits)
@@ -159,63 +183,86 @@ func (c *cascade) run(qber float64) error {
 		return nil
 	}
 	k := initialBlockSize(qber, n)
+	maxK := max(n/cascadeMaxDiv, 1)
 	for pass := 0; pass < cascadePasses; pass++ {
-		order := make([]int, n)
-		if pass == 0 {
-			for i := range order {
-				order[i] = i
-			}
-		} else {
-			order = randomPerm(n)
+		var seed []byte
+		if pass > 0 {
+			seed = randomBytes(32)
 		}
-
-		p := cascadePass{blockOf: make([]int, n)}
-		for start := 0; start < n; start += k {
-			end := min(start+k, n)
-			block := append([]int(nil), order[start:end]...)
-			for _, idx := range block {
-				p.blockOf[idx] = len(p.blocks)
-			}
-			p.blocks = append(p.blocks, block)
+		l := newLayout(n, k, seed)
+		if err := c.w.send(message{Type: msgECPass, Seed: seed, K: k}); err != nil {
+			return err
 		}
-		parities, err := c.ask(p.blocks)
+		par, err := c.reply(l.numBlocks())
 		if err != nil {
 			return err
 		}
-		p.aliceParity = parities
-		c.passes = append(c.passes, p)
-
-		var queue []blockRef
-		for b := range p.blocks {
-			queue = append(queue, blockRef{pass, b})
+		l.alice = par
+		c.passes = append(c.passes, l)
+		if err := c.fixAll(); err != nil {
+			return err
 		}
-		for len(queue) > 0 {
-			ref := queue[0]
-			queue = queue[1:]
-			pp := c.passes[ref.pass]
-			block := pp.blocks[ref.block]
-			if parityOf(c.bits, block) == pp.aliceParity[ref.block] {
-				continue
-			}
-			idx, err := c.binarySearch(block)
-			if err != nil {
-				return err
-			}
-			c.bits[idx] ^= 1
-			c.corrected++
-			// Fixing this bit changes the parity of the blocks that contain
-			// it in every pass; recheck them.
-			for q := range c.passes {
-				if q != ref.pass {
-					queue = append(queue, blockRef{q, c.passes[q].blockOf[idx]})
+		k = min(k*2, maxK)
+	}
+	return nil
+}
+
+// fixAll repeats batched binary searches until every block of every pass
+// has the same parity as Alice's.
+func (c *cascade) fixAll() error {
+	for {
+		var active []search
+		for p, l := range c.passes {
+			for b := 0; b < l.numBlocks(); b++ {
+				if parityOf(c.bits, l.block(b)) != l.alice[b] {
+					active = append(active, search{p, b, 0, len(l.block(b))})
 				}
 			}
 		}
-
-		k *= 2
-		if lim := max(n/cascadeMaxDiv, 1); k > lim {
-			k = lim
+		if len(active) == 0 {
+			return nil
+		}
+		for {
+			var ranges [][4]int
+			var waiting []int
+			for i, s := range active {
+				if s.hi-s.lo > 1 {
+					mid := (s.lo + s.hi) / 2
+					ranges = append(ranges, [4]int{s.pass, s.block, s.lo, mid})
+					waiting = append(waiting, i)
+				}
+			}
+			if len(ranges) == 0 {
+				break
+			}
+			if err := c.w.send(message{Type: msgParity, Ranges: ranges}); err != nil {
+				return err
+			}
+			par, err := c.reply(len(ranges))
+			if err != nil {
+				return err
+			}
+			for j, i := range waiting {
+				s := &active[i]
+				mid := (s.lo + s.hi) / 2
+				blk := c.passes[s.pass].block(s.block)
+				if parityOf(c.bits, blk[s.lo:mid]) != par[j] {
+					s.hi = mid
+				} else {
+					s.lo = mid
+				}
+			}
+		}
+		// Each search ended on a bit that differs from Alice's. Two searches
+		// can end on the same bit, so flip each position only once.
+		flipped := map[int]bool{}
+		for _, s := range active {
+			idx := c.passes[s.pass].block(s.block)[s.lo]
+			if !flipped[idx] {
+				flipped[idx] = true
+				c.bits[idx] ^= 1
+				c.corrected++
+			}
 		}
 	}
-	return nil
 }
