@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"time"
 
@@ -21,9 +22,14 @@ import (
 // Default settings.
 const (
 	DefaultPhotons       = 1 << 17
+	DefaultDecoyPhotons  = 1 << 22
 	DefaultTestBasisProb = 0.3
-	DefaultTimeout       = 2 * time.Minute
-	DefaultMaxPhotons    = 1 << 22
+	DefaultDecoyTestProb = 0.3
+	// DefaultMaxPhaseErr is the highest accepted phase error rate bound for the
+	// decoy-state source (the paper's φ_tol).
+	DefaultMaxPhaseErr = 0.11
+	DefaultTimeout     = 2 * time.Minute
+	DefaultMaxPhotons  = 1 << 23
 	// MaxChatMessage is the largest chat message accepted.
 	MaxChatMessage = 1 << 20
 )
@@ -48,7 +54,14 @@ const (
 
 // Config holds the settings for one side of a key exchange.
 type Config struct {
-	// Photons is how many photons Alice sends (Alice only).
+	// Source is the light source: SourceSingle (default, an ideal single-photon
+	// source) or SourceDecoy (weak laser with decoy states). Both peers must
+	// use the same value.
+	Source Source
+	// Decoy holds the intensities of the decoy-state source (Alice's values are
+	// sent to Bob, who checks them). Zero means DefaultDecoyParams.
+	Decoy DecoyParams
+	// Photons is how many pulses Alice sends (Alice only).
 	Photons int
 	// TestBasisProb is the chance of choosing the test basis for each photon.
 	TestBasisProb float64
@@ -74,11 +87,27 @@ type Config struct {
 }
 
 func (c Config) withDefaults() Config {
+	if c.Source == "" {
+		c.Source = SourceSingle
+	}
+	decoy := c.Source == SourceDecoy
 	if c.Photons == 0 {
 		c.Photons = DefaultPhotons
+		if decoy {
+			c.Photons = DefaultDecoyPhotons
+		}
 	}
 	if c.TestBasisProb == 0 {
 		c.TestBasisProb = DefaultTestBasisProb
+		if decoy {
+			c.TestBasisProb = DefaultDecoyTestProb
+		}
+	}
+	if decoy && c.Decoy == (DecoyParams{}) {
+		c.Decoy = DefaultDecoyParams()
+	}
+	if decoy && c.Security.MaxQBER == 0 {
+		c.Security.MaxQBER = DefaultMaxPhaseErr
 	}
 	if c.Cipher == "" {
 		c.Cipher = CipherAES
@@ -95,6 +124,15 @@ func (c Config) withDefaults() Config {
 }
 
 func (c Config) validate() error {
+	switch c.Source {
+	case SourceSingle:
+	case SourceDecoy:
+		if err := c.Decoy.Validate(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown source %q (use single or decoy)", c.Source)
+	}
 	if c.Photons < 1 || c.Photons > c.MaxPhotons {
 		return fmt.Errorf("photons must be between 1 and %d, got %d", c.MaxPhotons, c.Photons)
 	}
@@ -129,7 +167,8 @@ func (c Config) minKeyBits() int {
 
 // Stats describes what happened during the key exchange.
 type Stats struct {
-	Photons       int     // time slots (photons sent)
+	Source        Source  // light source
+	Photons       int     // pulses sent
 	Detected      int     // slots where Bob's detectors clicked
 	RawKeyBits    int     // n: detected, both used the key basis
 	TestBits      int     // k: detected, both used the test basis
@@ -143,6 +182,11 @@ type Stats struct {
 	PSKUsed       int     // pre-shared key bytes used (and later replaced)
 	KeyBytes      int     // key bytes left for the application
 	Authenticated bool    // the classical channel was authenticated
+
+	// Decoy-state source only: proven bounds from the decoy analysis.
+	SingleBound   float64 // lower bound on single-photon events among the key bits
+	VacuumBound   float64 // lower bound on vacuum events among the key bits
+	PhaseErrBound float64 // upper bound on the phase error rate of the single-photon events
 }
 
 // Role says which side of the protocol a session played.
@@ -244,7 +288,13 @@ func takeAuthKey(cfg Config, peerID string, pos uint64) (authKey, error) {
 
 func helloFor(cfg Config) message {
 	m := message{Type: msgHello, Version: ProtocolVersion, Auth: !cfg.NoAuth, Cipher: string(cfg.Cipher),
+		Source:  string(cfg.Source),
 		MaxQBER: cfg.Security.MaxQBER, EpsSec: cfg.Security.EpsSec, EpsCor: cfg.Security.EpsCor}
+	if cfg.Source == SourceDecoy {
+		p := cfg.Decoy.probs()
+		m.Mu = append([]float64(nil), cfg.Decoy.Mu[:]...)
+		m.PInt = append([]float64(nil), p[:]...)
+	}
 	if !cfg.NoAuth {
 		m.PSKID = cfg.PSK.ID()
 		m.PSKPos = cfg.PSK.Position()
@@ -262,26 +312,47 @@ func checkHello(m message, cfg Config) error {
 	if m.Cipher != string(cfg.Cipher) {
 		return fmt.Errorf("%w: cipher %q, we use %q", ErrIncompatible, m.Cipher, cfg.Cipher)
 	}
+	if m.Source != string(cfg.Source) {
+		return fmt.Errorf("%w: light source %q, we use %q", ErrIncompatible, m.Source, cfg.Source)
+	}
 	return nil
 }
 
-func encodePhotons(ps []Photon) []byte {
-	out := make([]byte, 2*len(ps))
+// decoyFromHello returns the decoy-state parameters Alice announced, after
+// checking the conditions the security bound needs.
+func decoyFromHello(m message) (DecoyParams, error) {
+	if len(m.Mu) != 3 || len(m.PInt) != 3 {
+		return DecoyParams{}, fmt.Errorf("%w: decoy parameters missing", ErrIncompatible)
+	}
+	d := DecoyParams{Mu: [3]float64{m.Mu[0], m.Mu[1], m.Mu[2]}, P: [3]float64{m.PInt[0], m.PInt[1], 0}}
+	if err := d.Validate(); err != nil {
+		return DecoyParams{}, fmt.Errorf("%w: %v", ErrIncompatible, err)
+	}
+	return d, nil
+}
+
+// maxPhotonsPerPulse is the most photons Bob accepts in one pulse (an honest
+// weak laser with at most 10 photons on average never gets near it).
+const maxPhotonsPerPulse = 255
+
+func encodePulses(ps []Pulse) []byte {
+	out := make([]byte, 4*len(ps))
 	for i, p := range ps {
-		binary.BigEndian.PutUint16(out[2*i:], uint16(p))
+		binary.BigEndian.PutUint16(out[4*i:], p.N)
+		binary.BigEndian.PutUint16(out[4*i+2:], p.Angle)
 	}
 	return out
 }
 
-func decodePhotons(b []byte, n int) ([]Photon, error) {
-	if len(b) != 2*n {
-		return nil, protocolErrorf("photon data has %d bytes, expected %d", len(b), 2*n)
+func decodePulses(b []byte, n int) ([]Pulse, error) {
+	if len(b) != 4*n {
+		return nil, protocolErrorf("pulse data has %d bytes, expected %d", len(b), 4*n)
 	}
-	out := make([]Photon, n)
+	out := make([]Pulse, n)
 	for i := range out {
-		out[i] = Photon(binary.BigEndian.Uint16(b[2*i:]))
-		if !out[i].valid() {
-			return nil, protocolErrorf("invalid photon polarization %d", out[i])
+		out[i] = Pulse{N: binary.BigEndian.Uint16(b[4*i:]), Angle: binary.BigEndian.Uint16(b[4*i+2:])}
+		if !out[i].valid() || out[i].N > maxPhotonsPerPulse {
+			return nil, protocolErrorf("invalid pulse (photons %d, angle %d)", out[i].N, out[i].Angle)
 		}
 	}
 	return out, nil
@@ -352,14 +423,96 @@ func (s *Session) recordTest(a, b []uint8, sec SecurityParams) {
 	s.Stats.TestErrors = errs
 	if len(a) > 0 {
 		s.Stats.QBER = float64(errs) / float64(len(a))
-		s.Stats.Margin = statisticalMargin(s.Stats.RawKeyBits, len(a), sec.EpsSec)
+		if s.Stats.Source != SourceDecoy {
+			s.Stats.Margin = statisticalMargin(s.Stats.RawKeyBits, len(a), sec.EpsSec)
+		}
 	}
+}
+
+// detectorSymmetric checks the assumption that Bob's detection probability does
+// not depend on his basis (both security proofs need it). It compares the share
+// of slots with a click for the two bases of Bob and fails if they differ by
+// more than 7 standard errors (false alarm chance about 3·10⁻¹² per session).
+// This is a monitor for a violated assumption, not a proof: a mismatch
+// smaller than the statistical noise stays hidden.
+func detectorSymmetric(detected, bobBases []uint8) bool {
+	var n, d [2]float64
+	for i := range detected {
+		b := bobBases[i] & 1
+		n[b]++
+		d[b] += float64(detected[i])
+	}
+	if n[0] < 100 || n[1] < 100 {
+		return true // too little data to test
+	}
+	p := (d[0] + d[1]) / (n[0] + n[1])
+	if p == 0 || p == 1 {
+		return true
+	}
+	se := math.Sqrt(p * (1 - p) * (1/n[0] + 1/n[1]))
+	return math.Abs(d[0]/n[0]-d[1]/n[1]) <= 7*se
+}
+
+// bound is what the parameter estimation concludes from the public statistics.
+type bound interface {
+	// verdict is nil if the test passed, else the reason to stop.
+	verdict() error
+	// keyLength is the allowed key length (whole bytes) for a given amount of
+	// information revealed by error correction.
+	keyLength(leakEC int) int
+}
+
+type singleBound struct {
+	n, k, errs int
+	sec        SecurityParams
+}
+
+func (b singleBound) verdict() error {
+	if exceeds(b.errs, b.k, b.sec.MaxQBER) {
+		return ErrEavesdropperDetected
+	}
+	return nil
+}
+
+func (b singleBound) keyLength(leak int) int { return secretKeyLength(b.n, b.k, leak, b.sec) }
+
+type decoyBound struct{ r decoyResult }
+
+func (b decoyBound) verdict() error { return b.r.verdict() }
+func (b decoyBound) keyLength(leak int) int {
+	return b.r.keyLength(leak, b.r.sec.EpsCor)
+}
+
+// estimate builds the bound for the configured light source.
+func (s *Session) estimate(src Source, dp DecoyParams, sec SecurityParams, keyIdx, testIdx []int,
+	inten []uint8, aliceTest, bobTest []uint8) bound {
+	if src != SourceDecoy {
+		return singleBound{n: len(keyIdx), k: len(testIdx), errs: s.Stats.TestErrors, sec: sec}
+	}
+	var c decoyCounts
+	for _, i := range keyIdx {
+		c.nX[inten[i]]++
+	}
+	for j, i := range testIdx {
+		c.nZ[inten[i]]++
+		if aliceTest[j] != bobTest[j] {
+			c.mZ[inten[i]]++
+		}
+	}
+	r := decoyEstimate(c, dp, sec)
+	s.Stats.SingleBound = r.s1X.LoFloat()
+	s.Stats.VacuumBound = r.s0X.LoFloat()
+	if r.ok {
+		s.Stats.PhaseErrBound = r.phi.HiFloat()
+	}
+	return decoyBound{r}
 }
 
 func (s *Session) runAlice(qw *wire, cfg Config) error {
 	cw := s.w
 	cw.startRecording()
 	sec := cfg.Security
+	s.Stats.Source = cfg.Source
 
 	// 1. Hello: versions, settings and pre-shared key position.
 	if err := cw.send(helloFor(cfg)); err != nil {
@@ -382,20 +535,30 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 		return err
 	}
 
-	// 2. Prepare random bits in random bases and send the photons.
+	// 2. Prepare random bits in random bases and send the pulses. A weak laser
+	// picks an intensity for each pulse and sends a Poisson number of photons.
 	n := cfg.Photons
 	bits := randomBits(n)
 	bases := randomBases(n, cfg.TestBasisProb)
-	photons := make([]Photon, n)
-	for i := range photons {
-		photons[i] = Prepare(bits[i], bases[i])
+	pulses := make([]Pulse, n)
+	inten := make([]uint8, n)
+	for i := range pulses {
+		p := Prepare(bits[i], bases[i])
+		if cfg.Source == SourceDecoy {
+			k := cfg.Decoy.sampleIntensity()
+			inten[i] = uint8(k)
+			p.N = poisson(cfg.Decoy.Mu[k])
+		}
+		pulses[i] = p
 	}
-	logger.Info.Printf("[Alice] sending %d photons over the quantum channel", n)
-	if err := qw.send(message{Type: msgPhotons, Count: n, Photons: encodePhotons(cfg.Channel.Transmit(photons))}); err != nil {
-		return fmt.Errorf("sending photons: %w", err)
+	logger.Info.Printf("[Alice] sending %d %s pulses over the quantum channel", n, cfg.Source)
+	fiber := cfg.Channel
+	if err := qw.send(message{Type: msgPhotons, Count: n, Pulses: encodePulses(pulses), Fiber: &fiber}); err != nil {
+		return fmt.Errorf("sending pulses: %w", err)
 	}
 
-	// 3. Sifting: learn which slots Bob detected and his bases, reveal ours.
+	// 3. Sifting: learn which slots Bob detected and his bases, reveal ours
+	// (and, for the decoy source, the intensity of each detected pulse).
 	m, err = cw.expect(msgDetect)
 	if err != nil {
 		return err
@@ -411,7 +574,18 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if err := cw.send(message{Type: msgBases, Count: n, Bases: bitutil.Pack(basesToBits(bases))}); err != nil {
+	if !detectorSymmetric(detected, bobBasisBits) {
+		return ErrDetectorMismatch
+	}
+	var detInten []byte
+	if cfg.Source == SourceDecoy {
+		for i := range detected {
+			if detected[i] == 1 {
+				detInten = append(detInten, inten[i])
+			}
+		}
+	}
+	if err := cw.send(message{Type: msgBases, Count: n, Bases: bitutil.Pack(basesToBits(bases)), Intensities: detInten}); err != nil {
 		return err
 	}
 	keyIdx, testIdx := sift(bases, basesFromBits(bobBasisBits), detected)
@@ -438,14 +612,15 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 		return err
 	}
 	s.recordTest(aliceTest, bobTest, sec)
+	b := s.estimate(cfg.Source, cfg.Decoy, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
 	logger.Info.Printf("[Alice] error rate on %d test bits: %.2f%% (tolerance %.2f%%)", len(testIdx), 100*s.Stats.QBER, 100*sec.MaxQBER)
-	if s.Stats.QBER > sec.MaxQBER {
-		return ErrEavesdropperDetected
+	if err := b.verdict(); err != nil {
+		return err
 	}
 	raw := pick(bits, keyIdx)
-	if secretKeyLength(len(raw), len(testIdx), 0, sec) < cfg.minKeyBits() {
+	if got := b.keyLength(0); got < cfg.minKeyBits() {
 		return fmt.Errorf("%w: even without error correction at most %d secret bits are possible, need %d",
-			ErrNotEnoughKey, secretKeyLength(len(raw), len(testIdx), 0, sec), cfg.minKeyBits())
+			ErrNotEnoughKey, got, cfg.minKeyBits())
 	}
 	if err := cw.send(message{Type: msgDecision, OK: true}); err != nil {
 		return err
@@ -478,7 +653,7 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 	}
 
 	// 7. Privacy amplification with a random Toeplitz matrix.
-	l := secretKeyLength(len(raw), len(testIdx), leak, sec)
+	l := b.keyLength(leak)
 	if l < cfg.minKeyBits() {
 		return fmt.Errorf("%w: only %d secret bits left, need %d", ErrNotEnoughKey, l, cfg.minKeyBits())
 	}
@@ -531,6 +706,7 @@ func countOnes(bits []uint8) int {
 func (s *Session) runBob(qw *wire, cfg Config) error {
 	cw := s.w
 	cw.startRecording()
+	s.Stats.Source = cfg.Source
 
 	// 1. Hello. Bob accepts Alice's security parameters only if they are at
 	// least as strict as his own.
@@ -548,6 +724,12 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 	if !sec.atLeastAsStrongAs(cfg.Security) {
 		return fmt.Errorf("%w: Alice's security parameters %+v are weaker than ours %+v", ErrIncompatible, sec, cfg.Security)
 	}
+	dp := cfg.Decoy
+	if cfg.Source == SourceDecoy {
+		if dp, err = decoyFromHello(m); err != nil {
+			return err
+		}
+	}
 	if !cfg.NoAuth && m.PSKID != cfg.PSK.ID() {
 		return fmt.Errorf("%w: the peers have different pre-shared key pools", ErrIncompatible)
 	}
@@ -563,23 +745,31 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		return err
 	}
 
-	// 2. Receive and measure photons.
+	// 2. Receive the pulses, send them through the fiber and measure them.
 	m, err = qw.expect(msgPhotons)
 	if err != nil {
-		return fmt.Errorf("receiving photons: %w", err)
+		return fmt.Errorf("receiving pulses: %w", err)
 	}
 	n := m.Count
 	if n < 1 || n > cfg.MaxPhotons {
-		return protocolErrorf("%d photons (we accept 1 to %d)", n, cfg.MaxPhotons)
+		return protocolErrorf("%d pulses (we accept 1 to %d)", n, cfg.MaxPhotons)
 	}
-	photons, err := decodePhotons(m.Photons, n)
+	pulses, err := decodePulses(m.Pulses, n)
 	if err != nil {
 		return err
 	}
+	var fiber ChannelOptions
+	if m.Fiber != nil {
+		fiber = *m.Fiber
+	}
+	if err := fiber.Validate(); err != nil {
+		return protocolErrorf("fiber: %v", err)
+	}
+	pulses = fiber.Transmit(pulses)
 	bases := randomBases(n, cfg.TestBasisProb)
 	bits := make([]uint8, n)
 	detected := make([]uint8, n)
-	for i, p := range photons {
+	for i, p := range pulses {
 		if b, ok := cfg.Detector.Detect(p, bases[i]); ok {
 			bits[i], detected[i] = b, 1
 		}
@@ -587,9 +777,13 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 	logger.Info.Printf("[Bob] measured %d time slots, %d detections", n, countOnes(detected))
 
 	// 3. Sifting.
+	bobBasisBits := basesToBits(bases)
 	if err := cw.send(message{Type: msgDetect, Count: n, Detected: bitutil.Pack(detected),
-		Bases: bitutil.Pack(basesToBits(bases))}); err != nil {
+		Bases: bitutil.Pack(bobBasisBits)}); err != nil {
 		return err
+	}
+	if !detectorSymmetric(detected, bobBasisBits) {
+		return informed(ErrDetectorMismatch) // Alice reaches the same verdict from the same data
 	}
 	m, err = cw.expect(msgBases)
 	if err != nil {
@@ -601,6 +795,25 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 	aliceBasisBits, err := unpack(m.Bases, n, "bases")
 	if err != nil {
 		return err
+	}
+	inten := make([]uint8, n)
+	switch {
+	case cfg.Source != SourceDecoy && len(m.Intensities) != 0:
+		return protocolErrorf("unexpected intensities")
+	case cfg.Source == SourceDecoy:
+		if len(m.Intensities) != countOnes(detected) {
+			return protocolErrorf("got %d intensities for %d detections", len(m.Intensities), countOnes(detected))
+		}
+		j := 0
+		for i := range detected {
+			if detected[i] == 1 {
+				if m.Intensities[j] > 2 {
+					return protocolErrorf("invalid intensity %d", m.Intensities[j])
+				}
+				inten[i] = m.Intensities[j]
+				j++
+			}
+		}
 	}
 	keyIdx, testIdx := sift(basesFromBits(aliceBasisBits), bases, detected)
 	s.recordSifting(n, countOnes(detected), keyIdx, testIdx)
@@ -623,12 +836,13 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		return err
 	}
 	s.recordTest(aliceTest, bobTest, sec)
+	b := s.estimate(cfg.Source, dp, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
 	logger.Info.Printf("[Bob] error rate on %d test bits: %.2f%%", len(testIdx), 100*s.Stats.QBER)
 	if _, err := cw.expect(msgDecision); err != nil {
 		return err
 	}
-	if s.Stats.QBER > sec.MaxQBER {
-		return protocolErrorf("Alice continued although the error rate is above the tolerance")
+	if err := b.verdict(); err != nil {
+		return protocolErrorf("Alice continued although the test failed: %v", err)
 	}
 
 	// 5. Error correction.
@@ -676,7 +890,7 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		return err
 	}
 	l := m.Length
-	if bound := secretKeyLength(len(raw), len(testIdx), leak, sec); l > bound || l%8 != 0 || l < cfg.minKeyBits() {
+	if bound := b.keyLength(leak); l > bound || l%8 != 0 || l < cfg.minKeyBits() {
 		return protocolErrorf("key length %d not allowed (bound %d, minimum %d)", l, bound, cfg.minKeyBits())
 	}
 	pseed, err := unpack(m.Seed, uhash.ToeplitzSeedLen(len(raw), l), "privacy amplification seed")

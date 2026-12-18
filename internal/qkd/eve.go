@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 
@@ -27,6 +28,14 @@ const (
 	// resends at 22.5° or 112.5°. Eve guesses every bit correctly with
 	// probability cos²(22.5°) ≈ 85% and also causes 25% errors.
 	AttackBreidbart Attack = "breidbart"
+	// AttackPNS is the photon-number-splitting attack against a weak laser.
+	// Whenever a pulse holds two or more photons, Eve keeps one, sends the rest
+	// to Bob, and measures her photon in the right basis after Alice announces
+	// it. Pulses with one photon are blocked, and the fiber loss they would have
+	// suffered is replaced by Eve's own lossless line, so Bob still sees the
+	// detection rate he expects. She causes no errors at all. Against a source
+	// that sends exactly one photon per pulse she can do nothing.
+	AttackPNS Attack = "pns"
 )
 
 // EveConfig configures the eavesdropper.
@@ -54,9 +63,9 @@ func (c EveConfig) withDefaults() EveConfig {
 func (c EveConfig) Validate() error {
 	c = c.withDefaults()
 	switch c.Attack {
-	case AttackNone, AttackIntercept, AttackBreidbart:
+	case AttackNone, AttackIntercept, AttackBreidbart, AttackPNS:
 	default:
-		return fmt.Errorf("unknown attack %q (use none, intercept or breidbart)", c.Attack)
+		return fmt.Errorf("unknown attack %q (use none, intercept, breidbart or pns)", c.Attack)
 	}
 	if c.Fraction < 0 || c.Fraction > 1 {
 		return fmt.Errorf("fraction must be between 0 and 1, got %v", c.Fraction)
@@ -85,7 +94,10 @@ type Eve struct {
 
 	mu        sync.Mutex
 	stats     EveStats
-	guess     []int8 // per slot: Eve's guess of Alice's bit, -1 if not attacked
+	guess     []int8  // per slot: Eve's guess of Alice's bit, -1 if not attacked
+	kept      []int32 // PNS: angle of the photon Eve kept per slot, -1 if none
+	helloMu   []float64
+	helloP    []float64
 	bobBases  []uint8
 	detected  []uint8
 	alicBases []uint8
@@ -106,14 +118,41 @@ func (e *Eve) Stats() EveStats {
 	return e.stats
 }
 
-// attack applies the configured attack to the photons and records guesses.
-func (e *Eve) attack(ps []Photon) []Photon {
-	out := make([]Photon, len(ps))
+// attack applies the configured attack to the pulses and records what Eve
+// knows. fiber is the channel Alice announced; for the PNS attack Eve takes
+// over the loss (see AttackPNS) and the returned channel is the one Bob should
+// apply.
+func (e *Eve) attack(ps []Pulse, fiber ChannelOptions) ([]Pulse, ChannelOptions) {
+	out := make([]Pulse, len(ps))
 	guess := make([]int8, len(ps))
+	kept := make([]int32, len(ps))
 	attacked := 0
+	pns := e.cfg.Attack == AttackPNS
+	sendProb := 1.0
+	if pns {
+		sendProb = e.pnsForwardProb(fiber)
+		fiber.DistanceKm, fiber.AttenuationDBPerKm = 0, 0 // Eve's line has no loss
+	}
 	for i, p := range ps {
-		out[i], guess[i] = p, -1
-		if p == Vacuum || e.cfg.Attack == AttackNone || (e.cfg.Fraction < 1 && randomFloat() >= e.cfg.Fraction) {
+		out[i], guess[i], kept[i] = p, -1, -1
+		if p.N == 0 || e.cfg.Attack == AttackNone {
+			continue
+		}
+		if pns {
+			if p.N >= 2 {
+				attacked++
+				kept[i] = int32(p.Angle)
+				if randomFloat() < sendProb {
+					out[i].N = p.N - 1
+				} else {
+					out[i].N = 0
+				}
+			} else {
+				out[i].N = 0
+			}
+			continue
+		}
+		if e.cfg.Fraction < 1 && randomFloat() >= e.cfg.Fraction {
 			continue
 		}
 		attacked++
@@ -121,18 +160,47 @@ func (e *Eve) attack(ps []Photon) []Photon {
 		case AttackIntercept:
 			b := Basis(randomBit())
 			bit := Measure(p, b)
-			out[i], guess[i] = Prepare(bit, b), int8(bit)
+			q := Prepare(bit, b)
+			out[i], guess[i] = Pulse{N: p.N, Angle: q.Angle}, int8(bit)
 		case AttackBreidbart:
 			bit := MeasureAt(p, 2250)
-			out[i], guess[i] = Photon(2250+int(bit)*9000), int8(bit)
+			out[i], guess[i] = Pulse{N: p.N, Angle: uint16(2250 + int(bit)*9000)}, int8(bit)
 		}
 	}
 	e.mu.Lock()
-	e.guess = guess
+	e.guess, e.kept = guess, kept
 	e.stats.Photons = len(ps)
 	e.stats.Attacked = attacked
 	e.mu.Unlock()
-	return out
+	return out, fiber
+}
+
+// pnsForwardProb is the share of multi-photon pulses Eve passes on so that
+// Bob's detection rate equals what the fiber alone would give for the
+// strongest intensity. Eve cannot tell the intensities apart.
+func (e *Eve) pnsForwardProb(fiber ChannelOptions) float64 {
+	e.mu.Lock()
+	mu, p := e.helloMu, e.helloP
+	e.mu.Unlock()
+	m := 0.5
+	if len(mu) > 0 && len(p) > 0 {
+		// average intensity over the announced mix
+		m = 0
+		for i := range mu {
+			if i < len(p) {
+				m += mu[i] * p[i]
+			}
+		}
+	}
+	if m <= 0 {
+		return 1
+	}
+	target := 1 - math.Exp(-fiber.Transmittance()*m)
+	multi := 1 - math.Exp(-m)*(1+m)
+	if multi <= 0 || target >= multi {
+		return 1
+	}
+	return target / multi
 }
 
 // Relay forwards traffic between Alice's connections (a*) and Bob's (b*),
@@ -206,14 +274,22 @@ func (e *Eve) quantumHook(line []byte) []byte {
 	if json.Unmarshal(line, &m) != nil || m.Type != msgPhotons {
 		return line
 	}
-	ps, err := decodePhotons(m.Photons, m.Count)
+	ps, err := decodePulses(m.Pulses, m.Count)
 	if err != nil {
 		return line
 	}
-	m.Photons = encodePhotons(e.attack(ps))
-	out, _ := json.Marshal(m)
-	logger.Info.Printf("[Eve] attacked %d of %d photons (%s)", e.Stats().Attacked, len(ps), e.cfg.Attack)
-	return out
+	var fiber ChannelOptions
+	if m.Fiber != nil {
+		fiber = *m.Fiber
+	}
+	out, newFiber := e.attack(ps, fiber)
+	m.Pulses = encodePulses(out)
+	if m.Fiber != nil {
+		m.Fiber = &newFiber
+	}
+	res, _ := json.Marshal(m)
+	logger.Info.Printf("[Eve] attacked %d of %d pulses (%s)", e.Stats().Attacked, len(ps), e.cfg.Attack)
+	return res
 }
 
 func (e *Eve) bobHook(line []byte) []byte {
@@ -252,6 +328,8 @@ func (e *Eve) aliceHook(line []byte) []byte {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	switch m.Type {
+	case msgHello:
+		e.helloMu, e.helloP = m.Mu, m.PInt
 	case msgBases:
 		if b, err := bitutil.Unpack(m.Bases, m.Count); err == nil {
 			e.alicBases = b
@@ -271,6 +349,12 @@ func (e *Eve) scoreTestBits(m message) {
 	alice, err := bitutil.Unpack(m.Bits, m.Count)
 	if err != nil {
 		return
+	}
+	// PNS: Eve measures the photons she kept, now that the bases are public.
+	for i := 0; i < n && len(e.kept) == n; i++ {
+		if e.kept[i] >= 0 {
+			e.guess[i] = int8(Measure(Pulse{N: 1, Angle: uint16(e.kept[i])}, Basis(e.alicBases[i])))
+		}
 	}
 	j := 0
 	for i := 0; i < n; i++ {

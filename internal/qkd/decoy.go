@@ -1,0 +1,181 @@
+package qkd
+
+import (
+	"fmt"
+
+	"github.com/albertnieto/qp2p-go/internal/ival"
+)
+
+// Finite-key security bound for BB84 with a weak laser and two decoy states:
+//
+//	C. C. W. Lim, M. Curty, N. Walenta, F. Xu, H. Zbinden,
+//	"Concise security bounds for practical decoy-state quantum key
+//	distribution", Phys. Rev. A 89, 022307 (2014), arXiv:1311.7129,
+//	Eqs. (1)–(5).
+//
+// Notation (the paper's key basis is X, its test basis is Z; here the key basis
+// is KeyBasis and the test basis is TestBasis):
+//
+//	nX[k]  detections in the key basis with intensity μ_k
+//	nZ[k]  detections in the test basis with intensity μ_k
+//	mZ[k]  of those, how many had a bit error
+//
+// The bound produces lower bounds s_{X,0}, s_{X,1} on the number of vacuum
+// and single-photon events among the key bits, and an upper bound φ on the
+// phase error rate of the single-photon events. Only those two kinds of events
+// are counted as secret, so a photon-number-splitting attack (which needs
+// pulses with two or more photons) cannot gain anything.
+//
+// Differences from the paper (all on the safe side):
+//
+//   - The paper's Eq. (14) adds up 21 failure events of probability ε each.
+//     The Hoeffding bounds for the *test-basis* statistics (s_{Z,0}, s_{Z,1})
+//     add 10 more, which Eq. (14) does not list. We use ε = ε_sec / 31, which
+//     makes every deviation term larger and keeps the total failure
+//     probability below ε_sec even when all 31 events are counted.
+//   - The phase-error bound uses the Serfling inequality for sampling without
+//     replacement (as in Tomamichel et al. 2012, Eq. (S10)–(S15)) instead of
+//     the Chernoff-type function γ of Fung, Ma and Chau. It is slightly
+//     looser but valid for every error rate, including zero errors, where γ is
+//     not defined.
+//   - All arithmetic is interval arithmetic with outward rounding.
+//   - Counts that are known to be non-negative are clamped at 0.
+const decoyFailureTerms = 31
+
+// decoyCounts are the observed statistics.
+type decoyCounts struct {
+	nX, nZ, mZ [3]int
+}
+
+// decoyResult is the outcome of the decoy-state analysis. Lower bounds are the
+// Lo ends of intervals, upper bounds the Hi ends.
+type decoyResult struct {
+	ok        bool   // the single-photon statistics are usable
+	s0X, s1X  ival.I // lower bounds: vacuum and single-photon events (key basis)
+	s0Z, s1Z  ival.I // lower bounds (test basis)
+	v1Z       ival.I // upper bound: bit errors among single-photon events (test basis)
+	phi       ival.I // upper bound: phase error rate of single-photon key events
+	sec       SecurityParams
+	eps, logE ival.I // ε and ln(1/ε)
+}
+
+func sum3(a [3]int) int { return a[0] + a[1] + a[2] }
+
+// decoyLower returns lower bounds on the number of vacuum and single-photon
+// events (Lim et al. Eqs. (2) and (3)) for one basis.
+func decoyLower(n [3]int, d DecoyParams, logE ival.I) (s0, s1 ival.I) {
+	zero := ival.Int(0)
+	nt := sum3(n)
+	if nt == 0 {
+		return zero, zero
+	}
+	p := d.probs()
+	var mu, f [3]ival.I
+	for k := 0; k < 3; k++ {
+		mu[k] = ival.Float(d.Mu[k])
+		f[k] = ival.Exp(mu[k]).Div(ival.Float(p[k]))
+	}
+	delta := ival.Sqrt(ival.Int(int64(nt)).Div(ival.Int(2)).Mul(logE))
+	var nPlus, nMinus [3]ival.I
+	for k := 0; k < 3; k++ {
+		c := ival.Int(int64(n[k]))
+		nPlus[k] = f[k].Mul(c.Add(delta))
+		nMinus[k] = f[k].Mul(c.Sub(delta)).Max0()
+	}
+	tau0, tau1 := ival.Int(0), ival.Int(0)
+	for k := 0; k < 3; k++ {
+		e := ival.Exp(mu[k].Neg())
+		tau0 = tau0.Add(ival.Float(p[k]).Mul(e))
+		tau1 = tau1.Add(ival.Float(p[k]).Mul(mu[k]).Mul(e))
+	}
+	m1, m2, m3 := mu[0], mu[1], mu[2]
+
+	// Eq. (2): s0 >= τ0 (μ2 n⁻_{μ3} − μ3 n⁺_{μ2}) / (μ2 − μ3)
+	s0 = tau0.Mul(m2.Mul(nMinus[2]).Sub(m3.Mul(nPlus[1]))).Div(m2.Sub(m3)).Max0()
+	// Eq. (3): s1 >= τ1 μ1 / ((μ2−μ3)(μ1−μ2−μ3)) ·
+	//   [ n⁻_{μ2} − n⁺_{μ3} − (μ2²−μ3²)/μ1² · (n⁺_{μ1} − s0/τ0) ]
+	// (the paper writes the denominator as μ1(μ2−μ3) − μ2² + μ3², which is the
+	// same number divided by μ1).
+	ratio := m2.Mul(m2).Sub(m3.Mul(m3)).Div(m1.Mul(m1))
+	inner := nMinus[1].Sub(nPlus[2]).Sub(ratio.Mul(nPlus[0].Sub(s0.Div(tau0))))
+	s1 = tau1.Mul(m1).Div(m2.Sub(m3).Mul(m1.Sub(m2).Sub(m3))).Mul(inner).Max0()
+	return s0, s1
+}
+
+// decoyEstimate runs the decoy-state analysis on the observed statistics.
+func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams) decoyResult {
+	r := decoyResult{sec: sec}
+	r.eps = ival.Float(sec.EpsSec).Div(ival.Int(decoyFailureTerms))
+	r.logE = ival.Ln(ival.Int(1).Div(r.eps))
+	r.s0X, r.s1X = decoyLower(c.nX, d, r.logE)
+	r.s0Z, r.s1Z = decoyLower(c.nZ, d, r.logE)
+
+	// Eq. (4): v_{Z,1} <= τ1 (m⁺_{Z,μ2} − m⁻_{Z,μ3}) / (μ2 − μ3).
+	p := d.probs()
+	mt := sum3(c.mZ)
+	delta := ival.Int(0)
+	if mt > 0 {
+		delta = ival.Sqrt(ival.Int(int64(mt)).Div(ival.Int(2)).Mul(r.logE))
+	}
+	var mu [3]ival.I
+	var mPlus, mMinus [3]ival.I
+	for k := 0; k < 3; k++ {
+		mu[k] = ival.Float(d.Mu[k])
+		f := ival.Exp(mu[k]).Div(ival.Float(p[k]))
+		cnt := ival.Int(int64(c.mZ[k]))
+		mPlus[k] = f.Mul(cnt.Add(delta))
+		mMinus[k] = f.Mul(cnt.Sub(delta)).Max0()
+	}
+	tau1 := ival.Int(0)
+	for k := 0; k < 3; k++ {
+		tau1 = tau1.Add(ival.Float(p[k]).Mul(mu[k]).Mul(ival.Exp(mu[k].Neg())))
+	}
+	r.v1Z = tau1.Mul(mPlus[1].Sub(mMinus[2])).Div(mu[1].Sub(mu[2])).Max0()
+
+	if !r.s1Z.LoPositive() || !r.s1X.LoPositive() {
+		return r
+	}
+	// Phase error rate of the key-basis single-photon events (Eq. (5)), with
+	// the Serfling bound: the test-basis single-photon events (c of them) are a
+	// random sample of all c + d single-photon events, d being the key-basis
+	// ones. With probability ≥ 1 − ε,
+	//   phase error rate (key) ≤ bit error rate (test) + μ,
+	//   μ = sqrt( (c+d)/(c·d) · (c+1)/c · ½ ln(1/ε) ).
+	// μ falls when c or d grows, so the lower bounds of c and d are safe.
+	cI := ival.I{Lo: r.s1Z.Lo, Hi: r.s1Z.Lo}
+	dI := ival.I{Lo: r.s1X.Lo, Hi: r.s1X.Lo}
+	b := r.v1Z.Div(cI)
+	mu2 := ival.Sqrt(cI.Add(dI).Div(cI.Mul(dI)).Mul(cI.Add(ival.Int(1))).Div(cI).Mul(r.logE).Div(ival.Int(2)))
+	r.phi = b.Add(mu2)
+	r.ok = true
+	return r
+}
+
+// verdict says whether parameter estimation passed. A nil error means yes.
+func (r decoyResult) verdict() error {
+	switch {
+	case !r.ok:
+		return fmt.Errorf("%w: too few single-photon events to estimate the phase error rate", ErrNotEnoughKey)
+	case !r.phi.HiLess(r.sec.MaxQBER):
+		return ErrEavesdropperDetected
+	}
+	return nil
+}
+
+// keyLength is Eq. (1) of the paper (without the floor, then rounded down to
+// whole bytes): the allowed key length in bits for the given amount of
+// information revealed by error correction.
+func (r decoyResult) keyLength(leakEC int, epsCor float64) int {
+	if !r.ok {
+		return 0
+	}
+	// Both s_{X,0} and s_{X,1}(1 − h(φ)) increase with s_{X,0}, s_{X,1}, so the
+	// lower bounds are used as exact numbers.
+	s0 := ival.I{Lo: r.s0X.Lo, Hi: r.s0X.Lo}
+	s1 := ival.I{Lo: r.s1X.Lo, Hi: r.s1X.Lo}
+	h := binaryEntropyUpper(r.phi)
+	pen1 := ival.Int(6).Mul(ival.Log2(ival.Int(decoyFailureTerms).Div(ival.Float(r.sec.EpsSec))))
+	pen2 := ival.Log2(ival.Int(2).Div(ival.Float(epsCor)))
+	v := s0.Add(s1.Mul(ival.Int(1).Sub(h))).Sub(ival.Int(int64(leakEC))).Sub(pen1).Sub(pen2)
+	return wholeBytes(v.FloorLo())
+}

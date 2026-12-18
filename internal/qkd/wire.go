@@ -14,7 +14,7 @@ import (
 
 // ProtocolVersion is sent in the hello message. Peers with different versions
 // refuse to talk.
-const ProtocolVersion = 2
+const ProtocolVersion = 3
 
 // MaxMessageSize is the largest message (one JSON line) accepted from a peer.
 const MaxMessageSize = 64 << 20
@@ -48,26 +48,33 @@ type message struct {
 	Type string `json:"type"`
 
 	// hello
-	Version  int      `json:"version,omitempty"`
-	Auth     bool     `json:"auth,omitempty"`
-	PSKID    string   `json:"psk_id,omitempty"`
-	PSKPos   uint64   `json:"psk_pos,omitempty"`
-	MaxQBER  float64  `json:"max_qber,omitempty"`
-	EpsSec   float64  `json:"eps_sec,omitempty"`
-	EpsCor   float64  `json:"eps_cor,omitempty"`
-	Cipher   string   `json:"cipher,omitempty"`
-	Photons  []byte   `json:"photons,omitempty"` // 2 bytes per photon
-	Count    int      `json:"count,omitempty"`   // number of items in a packed field
-	Detected []byte   `json:"detected,omitempty"`
-	Bases    []byte   `json:"bases,omitempty"`
-	Bits     []byte   `json:"bits,omitempty"`
-	Seed     []byte   `json:"seed,omitempty"`
-	Hash     []byte   `json:"hash,omitempty"`
-	K        int      `json:"k,omitempty"`
-	Ranges   [][4]int `json:"ranges,omitempty"`
-	Length   int      `json:"length,omitempty"`
-	OK       bool     `json:"ok,omitempty"`
-	Tag      []byte   `json:"tag,omitempty"`
+	Version int       `json:"version,omitempty"`
+	Auth    bool      `json:"auth,omitempty"`
+	PSKID   string    `json:"psk_id,omitempty"`
+	PSKPos  uint64    `json:"psk_pos,omitempty"`
+	MaxQBER float64   `json:"max_qber,omitempty"`
+	EpsSec  float64   `json:"eps_sec,omitempty"`
+	EpsCor  float64   `json:"eps_cor,omitempty"`
+	Cipher  string    `json:"cipher,omitempty"`
+	Source  string    `json:"source,omitempty"`
+	Mu      []float64 `json:"mu,omitempty"`
+	PInt    []float64 `json:"p_int,omitempty"`
+	Pulses  []byte    `json:"pulses,omitempty"` // 4 bytes per pulse: photon number, angle
+	// Fiber is simulation metadata: the fiber the pulses cross. The receiver
+	// applies it (so a spy standing at Alice's end can replace it).
+	Fiber       *ChannelOptions `json:"fiber,omitempty"`
+	Intensities []byte          `json:"intensities,omitempty"` // one byte per detected slot
+	Count       int             `json:"count,omitempty"`       // number of items in a packed field
+	Detected    []byte          `json:"detected,omitempty"`
+	Bases       []byte          `json:"bases,omitempty"`
+	Bits        []byte          `json:"bits,omitempty"`
+	Seed        []byte          `json:"seed,omitempty"`
+	Hash        []byte          `json:"hash,omitempty"`
+	K           int             `json:"k,omitempty"`
+	Ranges      [][4]int        `json:"ranges,omitempty"`
+	Length      int             `json:"length,omitempty"`
+	OK          bool            `json:"ok,omitempty"`
+	Tag         []byte          `json:"tag,omitempty"`
 
 	// chat
 	Seq        uint64 `json:"seq,omitempty"`
@@ -93,6 +100,9 @@ var (
 	ErrAuthFailed = errors.New("authentication failed: the classical channel was tampered with (or the pre-shared keys differ)")
 	// ErrIncompatible means the peers use different versions or settings.
 	ErrIncompatible = errors.New("peers are not compatible")
+	// ErrDetectorMismatch means Bob's detection rate depends on his basis, which
+	// the security proof forbids (a faulty or attacked detector).
+	ErrDetectorMismatch = errors.New("detection rate depends on the measurement basis: detector assumption violated")
 	// ErrProtocol means the peer sent an invalid message.
 	ErrProtocol = errors.New("protocol error")
 )
@@ -103,6 +113,7 @@ var abortCodes = map[string]error{
 	"not_enough_key": ErrNotEnoughKey,
 	"auth_failed":    ErrAuthFailed,
 	"incompatible":   ErrIncompatible,
+	"detector":       ErrDetectorMismatch,
 	"protocol":       ErrProtocol,
 }
 

@@ -27,10 +27,13 @@ import (
 // Every parity Alice reveals is public. Both sides count these bits; the count
 // is leak_EC in the key-length formula.
 
+// cascadePasses: 8 passes with a block size limit of n/4 left no errors in
+// thousands of simulated runs. It is a variable only so a test can break error
+// correction on purpose. Security never depends on it: leftover errors are
+// caught by the key check, and the revealed parities are counted in leak_EC.
+var cascadePasses = 8
+
 const (
-	// cascadePasses: 8 passes with a block size limit of n/4 left no errors
-	// in thousands of simulated runs.
-	cascadePasses = 8
 	// cascadeMaxDiv limits the block size to n/cascadeMaxDiv so every pass
 	// has several blocks.
 	cascadeMaxDiv = 4

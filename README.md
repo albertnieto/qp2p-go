@@ -86,13 +86,33 @@ Run `go run ./cmd/qkd <command> -h` for all flags. The main ones:
 | Flag | Commands | Meaning |
 | --- | --- | --- |
 | `-psk FILE` | listen, connect | pre-shared key pool |
-| `-photons N` | connect, demo | photons Alice sends (default 131072) |
+| `-source single\|decoy` | connect, listen, demo | ideal single photons, or weak laser with decoy states (default single) |
+| `-photons N` | connect, demo | pulses Alice sends (default 131072; 4194304 for decoy) |
 | `-km`, `-loss` | connect, demo | fiber length and loss (dB/km, default 0.2) |
 | `-noise P` | connect, demo | chance the fiber flips a photon |
 | `-efficiency`, `-dark` | listen, demo | detector efficiency and dark counts |
-| `-max-qber`, `-eps-sec`, `-eps-cor` | listen, connect | security parameters (defaults 5%, 1e-10, 1e-15) |
+| `-basis-mismatch P` | listen, demo | make the detector favor one basis (the monitor should catch it) |
+| `-max-qber`, `-eps-sec`, `-eps-cor` | listen, connect | security parameters (defaults 5% single / 11% decoy, 1e-10, 1e-15) |
 | `-cipher aes\|otp` | listen, connect, demo | message encryption |
 | `-attack`, `-fraction`, `-tamper` | eve, demo | spy behavior |
+
+## Weak laser and the photon-number-splitting attack
+
+A real laser sometimes sends two photons in one pulse. A spy can keep one and
+learn the bit without causing any error. With `-source decoy`, Alice sends
+pulses with three random brightness levels and Bob's detection rates per level
+show how many detections could come from single photons. Only those are used
+for the key.
+
+```sh
+go run ./cmd/qkd demo -source decoy -km 10 -noise 0.01          # works, shows the bounds
+go run ./cmd/qkd demo -source decoy -km 10 -eve -attack pns     # the spy causes no errors, but no key is made
+```
+
+Decoy mode needs millions of pulses per session (about 4 million by default)
+and gives no key at long distances. The analysis includes my own conservative
+changes to the paper's bound (see DESIGN.md §3b), and the code has not been
+reviewed by anyone else.
 
 ## How it works (short version)
 

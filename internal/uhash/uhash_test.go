@@ -3,6 +3,7 @@ package uhash
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"math/big"
 	"testing"
 )
@@ -72,30 +73,87 @@ func TestToeplitzUniversal(t *testing.T) {
 	}
 }
 
-func TestPolyMatchesDefinition(t *testing.T) {
-	r := make([]byte, 16)
-	rand.Read(r)
-	msg := make([]byte, 100)
-	rand.Read(msg)
-	// Naive: sum of m_i r^(L-i+1).
-	rv := fieldElement(r)
-	var coeffs []*big.Int
+// refPoly is the same polynomial hash computed with math/big, as a reference.
+func refPoly(r []byte, msg []byte) *big.Int {
+	P := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))
+	rv := new(big.Int).SetBytes(r)
+	rv.SetBit(rv, 127, 0)
+	if rv.Cmp(P) == 0 {
+		rv.SetInt64(0)
+	}
+	h := new(big.Int)
 	for i := 0; i < len(msg); i += blockBytes {
 		var blk [blockBytes]byte
 		copy(blk[:], msg[i:min(i+blockBytes, len(msg))])
-		coeffs = append(coeffs, new(big.Int).SetBytes(blk[:]))
+		h.Add(h, new(big.Int).SetBytes(blk[:]))
+		h.Mul(h, rv)
+		h.Mod(h, P)
 	}
-	coeffs = append(coeffs, big.NewInt(int64(len(msg))))
-	want := new(big.Int)
-	L := len(coeffs)
-	for i, c := range coeffs {
-		term := new(big.Int).Exp(rv, big.NewInt(int64(L-i)), P)
-		term.Mul(term, c)
-		want.Add(want, term)
+	h.Add(h, big.NewInt(int64(len(msg))))
+	h.Mul(h, rv)
+	h.Mod(h, P)
+	return h
+}
+
+func TestPolyMatchesBigIntReference(t *testing.T) {
+	for i := 0; i < 500; i++ {
+		r := make([]byte, 16)
+		rand.Read(r)
+		msg := make([]byte, i%97)
+		rand.Read(msg)
+		got := new(big.Int).SetBytes(poly(r, msg).bytes())
+		if got.Cmp(refPoly(r, msg)) != 0 {
+			t.Fatalf("poly differs from the big.Int reference for len %d", len(msg))
+		}
 	}
-	want.Mod(want, P)
-	if Poly(r, msg).Cmp(want) != 0 {
-		t.Fatal("Poly differs from the definition")
+}
+
+func TestFieldEdgeCases(t *testing.T) {
+	P := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))
+	vals := []*big.Int{big.NewInt(0), big.NewInt(1), big.NewInt(2), new(big.Int).Sub(P, big.NewInt(1)),
+		new(big.Int).Sub(P, big.NewInt(2)), new(big.Int).Rsh(P, 1), new(big.Int).Lsh(big.NewInt(1), 64),
+		new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1)), new(big.Int).Lsh(big.NewInt(1), 126)}
+	toFE := func(v *big.Int) fe {
+		b := v.FillBytes(make([]byte, 16))
+		return fe{lo: binary.BigEndian.Uint64(b[8:]), hi: binary.BigEndian.Uint64(b[:8])}
+	}
+	toBig := func(x fe) *big.Int { return new(big.Int).SetBytes(x.bytes()) }
+	for _, a := range vals {
+		for _, b := range vals {
+			sum := new(big.Int).Add(a, b)
+			sum.Mod(sum, P)
+			if toBig(toFE(a).add(toFE(b))).Cmp(sum) != 0 {
+				t.Fatalf("add(%v, %v) wrong", a, b)
+			}
+			prod := new(big.Int).Mul(a, b)
+			prod.Mod(prod, P)
+			if toBig(toFE(a).mul(toFE(b))).Cmp(prod) != 0 {
+				t.Fatalf("mul(%v, %v) wrong", a, b)
+			}
+		}
+	}
+	// 16 key bytes that map to P (all ones except the top bit) must become 0.
+	k := bytes.Repeat([]byte{0xFF}, 16)
+	if v := toBig(feFromKey(k)); v.Sign() != 0 {
+		t.Fatalf("key = P maps to %v, want 0", v)
+	}
+	k[0] = 0x7F
+	if v := toBig(feFromKey(k)); v.Sign() != 0 {
+		t.Fatalf("key = P maps to %v, want 0", v)
+	}
+	k[15] = 0xFE
+	if v := toBig(feFromKey(k)); v.Cmp(new(big.Int).Sub(P, big.NewInt(1))) != 0 {
+		t.Fatalf("key = P-1 maps to %v", v)
+	}
+	// Random cross-check.
+	for i := 0; i < 5000; i++ {
+		a, _ := rand.Int(rand.Reader, P)
+		b, _ := rand.Int(rand.Reader, P)
+		want := new(big.Int).Mul(a, b)
+		want.Mod(want, P)
+		if toBig(toFE(a).mul(toFE(b))).Cmp(want) != 0 {
+			t.Fatal("random mul mismatch")
+		}
 	}
 }
 
@@ -133,7 +191,7 @@ func FuzzPolyDistinct(f *testing.F) {
 		rand.Read(r)
 		// A collision has probability ≤ L/P ≈ 0; any hit means a bug in
 		// the encoding (e.g. padding ambiguity).
-		if Poly(r, a).Cmp(Poly(r, b)) == 0 {
+		if poly(r, a) == poly(r, b) {
 			t.Fatalf("collision for %q and %q", a, b)
 		}
 	})

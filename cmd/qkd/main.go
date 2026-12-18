@@ -111,7 +111,7 @@ func (c *common) add(fs *flag.FlagSet, quantum, classical string) {
 	fs.BoolVar(&c.verbose, "v", false, "show debug logs")
 	fs.BoolVar(&c.quiet, "q", false, "hide info logs")
 	fs.BoolVar(&c.showKey, "show-key", false, "print the key (for learning only)")
-	fs.Float64Var(&c.security.MaxQBER, "max-qber", qkd.DefaultMaxQBER, "highest accepted error rate (Q_tol)")
+	fs.Float64Var(&c.security.MaxQBER, "max-qber", 0, "highest accepted error rate (default 5% single, 11% decoy)")
 	fs.Float64Var(&c.security.EpsSec, "eps-sec", qkd.DefaultEpsSec, "secrecy parameter ε_sec")
 	fs.Float64Var(&c.security.EpsCor, "eps-cor", qkd.DefaultEpsCor, "correctness parameter ε_cor")
 }
@@ -136,8 +136,10 @@ func (c *common) config() (qkd.Config, error) {
 }
 
 func addFiber(fs *flag.FlagSet, cfg *qkd.Config) {
-	fs.IntVar(&cfg.Photons, "photons", qkd.DefaultPhotons, "number of photons to send")
-	fs.Float64Var(&cfg.TestBasisProb, "test-prob", qkd.DefaultTestBasisProb, "chance that a photon uses the test basis")
+	fs.IntVar(&cfg.Photons, "photons", 0, "number of pulses to send (default 131072, or 4194304 for -source decoy)")
+	fs.Float64Var(&cfg.TestBasisProb, "test-prob", 0, "chance that a pulse uses the test basis (default 0.3)")
+	src := (*string)(&cfg.Source)
+	fs.StringVar(src, "source", "single", "light source: single (ideal single photons) or decoy (weak laser with decoy states)")
 	fs.Float64Var(&cfg.Channel.DistanceKm, "km", 0, "fiber length in km")
 	fs.Float64Var(&cfg.Channel.AttenuationDBPerKm, "loss", 0.2, "fiber loss in dB per km")
 	fs.Float64Var(&cfg.Channel.Noise, "noise", 0, "chance (0-1) that the fiber flips a photon")
@@ -146,11 +148,12 @@ func addFiber(fs *flag.FlagSet, cfg *qkd.Config) {
 func addDetector(fs *flag.FlagSet, cfg *qkd.Config) {
 	fs.Float64Var(&cfg.Detector.Efficiency, "efficiency", 1, "detector efficiency (0-1)")
 	fs.Float64Var(&cfg.Detector.DarkCount, "dark", 0, "dark count probability per time slot")
+	fs.Float64Var(&cfg.Detector.BasisMismatch, "basis-mismatch", 0, "make the detector favor one basis by this share (a flaw the monitor should catch)")
 }
 
 func addEve(fs *flag.FlagSet, cfg *qkd.EveConfig) {
 	attack := (*string)(&cfg.Attack)
-	fs.StringVar(attack, "attack", "intercept", "attack: none, intercept or breidbart")
+	fs.StringVar(attack, "attack", "intercept", "attack: none, intercept, breidbart or pns (photon-number splitting, needs -source decoy)")
 	fs.Float64Var(&cfg.Fraction, "fraction", 1, "share of photons Eve attacks (0-1)")
 	fs.BoolVar(&cfg.Tamper, "tamper", false, "also change one public message (shows why authentication is needed)")
 }
@@ -299,7 +302,7 @@ func runDemo(args []string, stdout io.Writer) error {
 	fs.BoolVar(&c.noAuth, "insecure-no-auth", false, "turn authentication off (INSECURE)")
 	fs.BoolVar(&c.verbose, "v", false, "show debug logs")
 	fs.BoolVar(&c.quiet, "q", false, "hide info logs")
-	fs.Float64Var(&c.security.MaxQBER, "max-qber", qkd.DefaultMaxQBER, "highest accepted error rate")
+	fs.Float64Var(&c.security.MaxQBER, "max-qber", 0, "highest accepted error rate (default 5% single, 11% decoy)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -466,11 +469,17 @@ func closeBoth(a, b net.Conn) {
 func printStats(w io.Writer, s *qkd.Session, showKey bool) {
 	st := s.Stats
 	fmt.Fprintf(w, "=== %s: quantum key exchange finished ===\n", s.Role)
-	fmt.Fprintf(w, "  Photons sent:               %d\n", st.Photons)
+	fmt.Fprintf(w, "  Pulses sent:                %d\n", st.Photons)
 	fmt.Fprintf(w, "  Detected by Bob:            %d\n", st.Detected)
 	fmt.Fprintf(w, "  Raw key bits (n):           %d\n", st.RawKeyBits)
 	fmt.Fprintf(w, "  Test bits (k):              %d (%d errors, error rate %.2f%%)\n", st.TestBits, st.TestErrors, 100*st.QBER)
-	fmt.Fprintf(w, "  Statistical margin (μ):     %.2f%%\n", 100*st.Margin)
+	if st.Source == qkd.SourceDecoy {
+		fmt.Fprintf(w, "  Light source:               weak laser with decoy states\n")
+		fmt.Fprintf(w, "  Single-photon events (≥):   %.0f of %d key bits\n", st.SingleBound, st.RawKeyBits)
+		fmt.Fprintf(w, "  Phase error bound (≤):      %.2f%%\n", 100*st.PhaseErrBound)
+	} else {
+		fmt.Fprintf(w, "  Statistical margin (μ):     %.2f%%\n", 100*st.Margin)
+	}
 	if s.Role == qkd.RoleBob {
 		fmt.Fprintf(w, "  Bits fixed by Cascade:      %d\n", st.Corrected)
 	}
@@ -499,6 +508,9 @@ func printEve(w io.Writer, st qkd.EveStats) {
 	if st.TestBitsAttacked > 0 {
 		fmt.Fprintf(w, "  Of the revealed test bits she had attacked: guessed %d of %d (%.1f%%)\n",
 			st.TestBitsGuessed, st.TestBitsAttacked, 100*float64(st.TestBitsGuessed)/float64(st.TestBitsAttacked))
+	}
+	if st.KeyBitsAttacked > 0 {
+		fmt.Fprintf(w, "  Sifted key-basis slots whose photon she held: %d\n", st.KeyBitsAttacked)
 	}
 	if st.Tampered {
 		fmt.Fprintln(w, "  She changed one public message.")

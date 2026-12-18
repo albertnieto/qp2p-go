@@ -59,11 +59,11 @@ func attackErrorRate(t *testing.T, cfg EveConfig) (errRate, guessRate float64) {
 	}
 	const n = 20000
 	bits, bases := randomBits(n), randomBases(n, 0.5)
-	ps := make([]Photon, n)
+	ps := make([]Pulse, n)
 	for i := range ps {
 		ps[i] = Prepare(bits[i], bases[i])
 	}
-	out := e.attack(ps)
+	out, _ := e.attack(ps, ChannelOptions{})
 	errs, right := 0, 0
 	for i := range out {
 		if Measure(out[i], bases[i]) != bits[i] {
@@ -93,20 +93,23 @@ func TestAttacks(t *testing.T) {
 func TestChannelAndDetector(t *testing.T) {
 	ch := ChannelOptions{DistanceKm: 50, AttenuationDBPerKm: 0.2}
 	near(t, "transmittance", ch.Transmittance(), 0.1, 1e-9)
-	ps := make([]Photon, 20000)
+	ps := make([]Pulse, 20000)
+	for i := range ps {
+		ps[i] = Pulse{N: 1}
+	}
 	lost := 0
 	for _, p := range ch.Transmit(ps) {
-		if p == Vacuum {
+		if p.N == 0 {
 			lost++
 		}
 	}
 	near(t, "loss", float64(lost)/20000, 0.9, 0.01)
 
 	d := DetectorOptions{Efficiency: 0.5}
-	near(t, "efficiency", rate(20000, func() bool { _, ok := d.Detect(0, Rectilinear); return ok }), 0.5, 0.015)
+	near(t, "efficiency", rate(20000, func() bool { _, ok := d.Detect(Pulse{N: 1}, Rectilinear); return ok }), 0.5, 0.015)
 	d = DetectorOptions{Efficiency: 1, DarkCount: 0.1}
-	near(t, "dark clicks", rate(20000, func() bool { _, ok := d.Detect(Vacuum, Rectilinear); return ok }), 0.19, 0.015)
-	if _, ok := (DetectorOptions{Efficiency: 1}).Detect(Vacuum, Diagonal); ok {
+	near(t, "dark clicks", rate(20000, func() bool { _, ok := d.Detect(Pulse{}, Rectilinear); return ok }), 0.19, 0.015)
+	if _, ok := (DetectorOptions{Efficiency: 1}).Detect(Pulse{}, Diagonal); ok {
 		t.Fatal("click with no photon and no dark counts")
 	}
 }

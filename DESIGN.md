@@ -70,12 +70,25 @@ Default parameters: `Q_tol = 5%`, `ε_sec = 1e-10`, `ε_cor = 1e-15`.
 
 ### What the security claim covers
 
-The paper proves security against **general (coherent) attacks** for a source
-that really emits single photons in the BB84 states, a memoryless Bob whose
-detection probability does not depend on his basis, and an **authenticated**
-classical channel. The simulation matches these: Alice emits ideal single
-photons, and Bob's detector is basis-independent (when both detectors click he
-picks a random bit — "squashing").
+There are two light sources (`-source single|decoy`).
+
+**Single (ideal).** The paper proves security against general (coherent)
+attacks for a source that really emits one photon per pulse in the BB84
+states, a memoryless Bob whose detection probability does not depend on his
+basis, and an authenticated classical channel. The simulation matches these.
+
+**Decoy (weak laser).** A real laser emits a random number of photons per
+pulse (Poisson with mean μ). Pulses with two or more photons let Eve keep one
+copy (photon-number-splitting, PNS) and learn the bit without causing any error.
+Alice therefore picks one of three mean photon numbers per pulse at random
+(signal μ1 = 0.5, decoys μ2 = 0.1 and μ3 = 0, probabilities 0.5/0.25/0.25) and
+reveals the choice after Bob's detections. Bob's detection rate for each
+intensity then bounds how many detections came from single photons (see §3b).
+The bound is the finite-key analysis of Lim, Curty, Walenta, Xu, Zbinden, PRA
+89, 022307 (2014).
+
+Both modes use the same classical steps (sifting, test, Cascade, key check,
+privacy amplification, authentication). Only the key-length bound changes.
 
 ## 2. Authentication
 
@@ -119,6 +132,69 @@ protocol can avoid that.
 * Seeds come from `crypto/rand`. They are sent in the clear (that is allowed:
   the seed only needs to be independent of Eve's information).
 
+## 3b. Decoy-state key length (`decoy.go`)
+
+Notation: key basis `+` ("X" in the paper), test basis `x` ("Z" in the paper).
+For each intensity `k` the program counts `n_{X,k}` (detections in the key
+basis), `n_{Z,k}` (test basis) and `m_{Z,k}` (test-basis errors). With
+`τ_n = Σ_k p_k e^{−μ_k} μ_k^n / n!` and Hoeffding-shifted counts
+`n^±_{k} = e^{μ_k}/p_k · (n_k ± sqrt(n/2 · ln(1/ε)))` it computes lower bounds on
+vacuum events `s_{X,0}` and single-photon events `s_{X,1}`, an upper bound on
+the single-photon bit-error count `v_{Z,1}`, and from it an upper bound `φ` on
+the phase error rate of the single-photon events. The key length is
+
+`ℓ = ⌊ s_{X,0} + s_{X,1}(1 − h(φ)) − leak_EC − 6·log2(31/ε_sec) − log2(2/ε_cor) ⌋`,
+
+rounded down to whole bytes. The program **does not follow the paper to the
+letter** in these places. All are on the safe side, but they are my choices and
+nobody has reviewed them:
+
+1. **31 instead of 21 failure terms.** The paper splits `ε_sec` over 21 events.
+   I count about ten more Hoeffding events (the test-basis statistics), so I
+   use `ε = ε_sec/31` everywhere. The key is slightly shorter.
+2. **Phase error via Serfling.** The paper uses a Chernoff-style bound
+   (Fung–Ma–Chau) whose correction is undefined at zero errors. I use a
+   Serfling bound for sampling without replacement: the phase error of the
+   `s_{X,1}` key single-photon events is bounded by the error rate seen on the
+   `s_{Z,1}` test single-photon events plus
+   `sqrt((c+d)/(cd) · (c+1)/c · ½ ln(1/ε))` with `c = s_{Z,1}`, `d = s_{X,1}`
+   (both lower bounds).
+3. **All detections are used.** The paper fixes the block size in advance. Here
+   the block is whatever Bob detected. Detection counts depend only on public
+   statistics, but this is a simplification I did not prove.
+4. **Clamping.** Known non-negative counts are clamped at zero.
+
+All arithmetic runs in interval arithmetic (§3c): each result is an interval
+guaranteed to contain the true value, and the key length uses the lower end.
+
+**Tests.** `TestDecoyBoundsAreSound` simulates the whole source, fiber and
+detectors and checks that the lower bounds `s_{X,0}`, `s_{X,1}` never exceed the
+true number of vacuum and single-photon events. `TestDecoyBoundIsReasonablyTight`
+checks the bound uses most (>70%) of the true single-photon events at 10 km.
+`TestPNSAttackLeavesNoKey` and `TestDecoyExchangePNSAttackFails` check that the
+PNS attack, which Eve can run without causing a single error, leaves no key at
+10, 25 and 50 km. These are statistical checks of the *implementation*, not a
+proof of the paper's theorem.
+
+With the defaults (4M pulses, 30% test basis, no eavesdropper, 0.2 dB/km, 1%
+noise) a 10 km link gives about 90k secret bits and 25 km about 35k. Short
+blocks give no key: the bound needs many events per intensity.
+
+## 3c. Interval arithmetic and constant-time tags
+
+* `internal/ival` implements intervals of 256-bit `big.Float` with outward
+  rounding, including `exp`, `ln`, `log2` and `sqrt` with explicit series
+  remainders. `secretKeyLength` and the decoy bound compute with intervals and
+  use the safe end, so floating-point rounding cannot make the key longer than
+  the formulas allow. Abort thresholds are compared exactly (`big.Rat`).
+  Float64 values appear only in displays and in the sampling of the simulation.
+* `uhash` computes Wegman–Carter tags in GF(2^127−1) with fixed-size limbs and
+  `bits.Mul64/Add64/Sub64` and mask-based reduction, without `math/big`, so the
+  tag arithmetic has no secret-dependent branches or memory addresses. A test
+  compares it with a `big.Int` reference, including edge cases. This covers
+  tag arithmetic only: Go gives no constant-time guarantee for the rest of the
+  program and I did not measure timing.
+
 ## 4. Error correction
 
 Cascade (Brassard–Salvail 1993), 8 passes, first block size `⌈0.73/Q⌉`, doubling
@@ -127,8 +203,13 @@ about `log2(block)` round trips. Passes use a public permutation seed. In our
 tests Cascade reveals about 1.2× the Shannon limit `n·h(Q)` at 5–10% error, and
 more at 1% error. Every revealed bit is counted in `leak_EC`.
 
-If Cascade leaves a difference, the key check (step 7) catches it with
-probability `1 − ε_cor` and both sides discard the key.
+**Correctness does not depend on Cascade being tuned right.** If Cascade leaves
+a difference, the key check (a random Toeplitz hash, see §3) catches it with
+probability `1 − ε_cor` and both sides discard the key. Failures therefore cost
+availability, never secrecy or correctness. `TestBrokenErrorCorrectionIsCaught`
+sets Cascade to one pass and checks that the session ends with `ErrKeyMismatch`
+and no key. The pass count (8) and the block rule are empirical (no failure
+in 1500 simulated runs); that is a statement about availability only.
 
 ## 5. Application encryption
 
@@ -154,8 +235,22 @@ probability `1 − ε_cor` and both sides discard the key.
     she guesses 75% of attacked bits.
   * `breidbart`: measure at 22.5°, resend at 22.5°/112.5°. 25% errors; she
     guesses 85.4%.
-  * `-fraction f`: attack only a share of photons.
+  * `pns`: photon-number splitting. For each pulse with two or more photons
+    Eve keeps one, forwards the others, and measures hers in the right basis
+    after the bases are announced. She blocks one-photon pulses and replaces the
+    fiber loss with her own lossless line, forwarding enough multi-photon
+    pulses that Bob sees about the detection rate he expects. She causes no
+    errors. Against the single-photon source she can only block.
+  * `-fraction f`: attack only a share of photons (not used by `pns`).
   * `-tamper`: change one public message; detected only when authentication is on.
+
+**Detector monitor.** Both security proofs assume Bob's detection chance does
+not depend on his basis. Both sides compare the share of clicks for Bob's two
+bases (two-proportion z-test, threshold 7 standard errors, about 3·10⁻¹² false
+alarms per session, skipped with fewer than 100 slots per basis) and abort with
+`ErrDetectorMismatch` if they differ. This catches a crude flaw (for example
+`-basis-mismatch 0.1`). It is a monitor for a violated assumption, **not** a
+proof: a bias below the statistical noise, or any other detector flaw, passes.
 
 Tests measure all these rates (error 0.25, guess 0.75 and 0.854, Malus law,
 loss, detection).
@@ -171,7 +266,7 @@ measurement-device-independent QKD) are not simulated.
 
 * Messages are JSON lines, at most 64 MiB each; the reader never buffers more.
 * Every read and write has a timeout (default 2 minutes) until the chat starts.
-* Photon counts are limited (default 4M) before any memory is allocated.
+* Pulse counts are limited (default 8M) before any memory is allocated.
 * Parity requests are range-checked, and the number of parities is capped.
 * A hello message carries the protocol version, authentication and cipher
   settings; mismatches abort with `ErrIncompatible` on both sides.
@@ -182,25 +277,38 @@ measurement-device-independent QKD) are not simulated.
 
 These are real gaps. Please open issues or pull requests.
 
-1. **Single-photon source only.** No weak coherent pulses, no photon-number
-   splitting attack, no decoy states. A real system needs them.
-2. **No side channels.** Detector blinding, timing attacks, and others are not
-   modeled.
-3. **Rounding of floating-point math.** The key length uses `float64`. A
-   rigorous implementation would use interval arithmetic and round every term
-   in the pessimistic direction. The error is far below one bit, and the
-   result is rounded down to a whole byte, but it is not proven.
-4. **Small-sample Cascade tuning is empirical.** The 8-pass setup came from
-   simulations (zero failures in 1500 runs) and is not a theorem. The key check
-   makes failures safe (key discarded), not impossible.
-5. **The statistical bound assumes a fixed `Q_tol`.** The program does not adapt
-   `Q_tol` to the channel.
-6. **Timing.** Tag verification is constant-time, but the rest of the code is
-   not written to be constant-time.
+1. **Not audited.** Nobody outside this repository has reviewed this code, the
+   deviations in §3b (31 terms, Serfling, all detections used) or the
+   simulation of the weak laser. A security claim needs a review by people who
+   know the decoy-state analysis.
+2. **Side channels are only partly covered.** The detector monitor (§6) catches
+   a large basis-dependent detection difference. Detector blinding, timing,
+   Trojan-horse and other attacks, and any flaw smaller than the monitor's
+   statistical resolution, are not modeled or detected. No software can remove
+   hardware side channels.
+3. **Simulation, not physics.** The "photons" travel over TCP. The weak laser is
+   modeled with ideal phase randomization, an exact Poisson photon number and
+   exact intensities. Real lasers have intensity fluctuations and correlations
+   that the analysis does not cover. Random numbers for the simulated physics
+   come from ChaCha8 (seeded from `crypto/rand`) with 53-bit floating-point
+   sampling; bulk secret bits use `crypto/rand`.
+4. **Timing.** Tag arithmetic is written without secret-dependent branches
+   (§3c), but the rest (Toeplitz, Cascade, AES via the Go library) is not
+   written or tested to be constant-time.
+5. **Block-size limits.** The decoy bound needs millions of pulses per session
+   (about 4M for a useful key at 10–25 km) and gives no key at long distance or
+   with small blocks. Pulse counts above 8M are refused because messages are
+   limited to 64 MiB.
+6. **The tolerance is fixed per session.** `Q_tol` (single) or the phase error
+   tolerance (decoy) is not adapted to the channel.
 7. **No persistent identity beyond the pool.** There is no key rotation policy
    other than the automatic refilling.
-8. **Trusted relays only.**
-9. **Not audited.** Nobody outside this repository has reviewed this code.
+8. **Trusted relays only.** A relay in the network mode knows the key.
+
+Previously listed and now addressed (with the caveats above): rounding of
+floating-point math (interval arithmetic), single-photon-only source (decoy
+states and PNS attack), Cascade tuning (correctness no longer depends on it),
+and part of the timing issue (tag arithmetic).
 
 ## 10. References
 
@@ -218,3 +326,15 @@ These are real gaps. Please open issues or pull requests.
    2005 (leftover hash lemma).
 7. H. Krawczyk, *LFSR-based hashing and authentication*, CRYPTO 1994 (Toeplitz
    hashing).
+8. C.-C. W. Lim, M. Curty, N. Walenta, F. Xu, H. Zbinden, *Concise security
+   bounds for practical decoy-state quantum key distribution*, PRA 89, 022307
+   (2014). arXiv:1311.7129.
+9. W.-Y. Hwang, *Quantum key distribution with high loss: toward global secure
+   communication*, PRL 91, 057901 (2003).
+10. H.-K. Lo, X. Ma, K. Chen, *Decoy state quantum key distribution*, PRL 94,
+    230504 (2005).
+11. X.-B. Wang, *Beating the photon-number-splitting attack in practical quantum
+    cryptography*, PRL 94, 230503 (2005).
+12. B. Huttner, N. Imoto, N. Gisin, T. Mor, *Quantum cryptography with coherent
+    states*, PRA 51, 1863 (1995); G. Brassard, N. Lütkenhaus, T. Mor, B. Sanders,
+    *Limitations on practical quantum cryptography*, PRL 85, 1330 (2000).
