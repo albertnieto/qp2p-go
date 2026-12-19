@@ -25,6 +25,10 @@ const (
 	DefaultDecoyPhotons  = 1 << 22
 	DefaultTestBasisProb = 0.3
 	DefaultDecoyTestProb = 0.3
+	// DefaultKeyBlock and DefaultTestBlock are the decoy-state sample sizes
+	// n_X and n_Z (see Config.KeyBlock).
+	DefaultKeyBlock  = 200000
+	DefaultTestBlock = 40000
 	// DefaultMaxPhaseErr is the highest accepted phase error rate bound for the
 	// decoy-state source (the paper's φ_tol).
 	DefaultMaxPhaseErr = 0.11
@@ -61,6 +65,16 @@ type Config struct {
 	// Decoy holds the intensities of the decoy-state source (Alice's values are
 	// sent to Bob, who checks them). Zero means DefaultDecoyParams.
 	Decoy DecoyParams
+	// Bound selects how the decoy-state key length is computed (DecoyBound).
+	// Both peers must use the same value.
+	Bound DecoyBound
+	// KeyBlock (n_X) and TestBlock (n_Z) are the number of sifted key-basis and
+	// test-basis detections that go into the analysis. Alice picks a random
+	// subset of exactly these sizes after sifting, so the sizes cannot depend
+	// on the data. Zero means "use all" for the single-photon source and
+	// DefaultKeyBlock / DefaultTestBlock for the decoy source. Alice's values
+	// are sent to Bob.
+	KeyBlock, TestBlock int
 	// Photons is how many pulses Alice sends (Alice only).
 	Photons int
 	// TestBasisProb is the chance of choosing the test basis for each photon.
@@ -103,6 +117,15 @@ func (c Config) withDefaults() Config {
 			c.TestBasisProb = DefaultDecoyTestProb
 		}
 	}
+	if decoy && c.KeyBlock == 0 {
+		c.KeyBlock = DefaultKeyBlock
+	}
+	if decoy && c.TestBlock == 0 {
+		c.TestBlock = DefaultTestBlock
+	}
+	if c.Bound == "" {
+		c.Bound = BoundConservative
+	}
 	if decoy && c.Decoy == (DecoyParams{}) {
 		c.Decoy = DefaultDecoyParams()
 	}
@@ -132,6 +155,12 @@ func (c Config) validate() error {
 		}
 	default:
 		return fmt.Errorf("unknown source %q (use single or decoy)", c.Source)
+	}
+	if err := c.Bound.Validate(); err != nil {
+		return err
+	}
+	if c.KeyBlock < 0 || c.TestBlock < 0 || c.KeyBlock > c.MaxPhotons || c.TestBlock > c.MaxPhotons {
+		return fmt.Errorf("sample sizes must be between 0 and %d, got %d and %d", c.MaxPhotons, c.KeyBlock, c.TestBlock)
 	}
 	if c.Photons < 1 || c.Photons > c.MaxPhotons {
 		return fmt.Errorf("photons must be between 1 and %d, got %d", c.MaxPhotons, c.Photons)
@@ -288,7 +317,7 @@ func takeAuthKey(cfg Config, peerID string, pos uint64) (authKey, error) {
 
 func helloFor(cfg Config) message {
 	m := message{Type: msgHello, Version: ProtocolVersion, Auth: !cfg.NoAuth, Cipher: string(cfg.Cipher),
-		Source:  string(cfg.Source),
+		Source: string(cfg.Source), Bound: string(cfg.Bound), KeyBlock: cfg.KeyBlock, TestBlock: cfg.TestBlock,
 		MaxQBER: cfg.Security.MaxQBER, EpsSec: cfg.Security.EpsSec, EpsCor: cfg.Security.EpsCor}
 	if cfg.Source == SourceDecoy {
 		p := cfg.Decoy.probs()
@@ -314,6 +343,9 @@ func checkHello(m message, cfg Config) error {
 	}
 	if m.Source != string(cfg.Source) {
 		return fmt.Errorf("%w: light source %q, we use %q", ErrIncompatible, m.Source, cfg.Source)
+	}
+	if cfg.Source == SourceDecoy && m.Bound != string(cfg.Bound) {
+		return fmt.Errorf("%w: key length bound %q, we use %q", ErrIncompatible, m.Bound, cfg.Bound)
 	}
 	return nil
 }
@@ -356,6 +388,43 @@ func decodePulses(b []byte, n int) ([]Pulse, error) {
 		}
 	}
 	return out, nil
+}
+
+// randomUint returns a uniform number in [0, bound) by rejection sampling.
+func randomUint(bound uint64) uint64 {
+	limit := ^uint64(0) - (^uint64(0) % bound)
+	for {
+		if v := randWord(); v < limit {
+			return v % bound
+		}
+	}
+}
+
+// chooseSample returns a bit mask over total positions with exactly size ones,
+// chosen uniformly at random (exact Fisher–Yates with crypto/rand).
+func chooseSample(total, size int) []uint8 {
+	perm := make([]int, total)
+	for i := range perm {
+		perm[i] = i
+	}
+	mask := make([]uint8, total)
+	for i := 0; i < size; i++ {
+		j := i + int(randomUint(uint64(total-i)))
+		perm[i], perm[j] = perm[j], perm[i]
+		mask[perm[i]] = 1
+	}
+	return mask
+}
+
+// applyMask keeps the entries of idx whose mask bit is 1.
+func applyMask(idx []int, mask []uint8) []int {
+	out := make([]int, 0, len(idx))
+	for i, j := range idx {
+		if mask[i] == 1 {
+			out = append(out, j)
+		}
+	}
+	return out
 }
 
 func unpack(b []byte, n int, what string) ([]uint8, error) {
@@ -484,7 +553,7 @@ func (b decoyBound) keyLength(leak int) int {
 }
 
 // estimate builds the bound for the configured light source.
-func (s *Session) estimate(src Source, dp DecoyParams, sec SecurityParams, keyIdx, testIdx []int,
+func (s *Session) estimate(src Source, mode DecoyBound, dp DecoyParams, sec SecurityParams, keyIdx, testIdx []int,
 	inten []uint8, aliceTest, bobTest []uint8) bound {
 	if src != SourceDecoy {
 		return singleBound{n: len(keyIdx), k: len(testIdx), errs: s.Stats.TestErrors, sec: sec}
@@ -499,7 +568,7 @@ func (s *Session) estimate(src Source, dp DecoyParams, sec SecurityParams, keyId
 			c.mZ[inten[i]]++
 		}
 	}
-	r := decoyEstimate(c, dp, sec)
+	r := decoyEstimate(c, dp, sec, mode)
 	s.Stats.SingleBound = r.s1X.LoFloat()
 	s.Stats.VacuumBound = r.s0X.LoFloat()
 	if r.ok {
@@ -585,10 +654,21 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 			}
 		}
 	}
-	if err := cw.send(message{Type: msgBases, Count: n, Bases: bitutil.Pack(basesToBits(bases)), Intensities: detInten}); err != nil {
+	keyAll, testAll := sift(bases, basesFromBits(bobBasisBits), detected)
+	bm := message{Type: msgBases, Count: n, Bases: bitutil.Pack(basesToBits(bases)), Intensities: detInten}
+	keyIdx, testIdx := keyAll, testAll
+	if cfg.KeyBlock > 0 || cfg.TestBlock > 0 {
+		if len(keyAll) < cfg.KeyBlock || len(testAll) < cfg.TestBlock {
+			return fmt.Errorf("%w: only %d key-basis and %d test-basis detections, need %d and %d",
+				ErrNotEnoughKey, len(keyAll), len(testAll), cfg.KeyBlock, cfg.TestBlock)
+		}
+		km, tm := chooseSample(len(keyAll), cfg.KeyBlock), chooseSample(len(testAll), cfg.TestBlock)
+		bm.KeySel, bm.TestSel = bitutil.Pack(km), bitutil.Pack(tm)
+		keyIdx, testIdx = applyMask(keyAll, km), applyMask(testAll, tm)
+	}
+	if err := cw.send(bm); err != nil {
 		return err
 	}
-	keyIdx, testIdx := sift(bases, basesFromBits(bobBasisBits), detected)
 	s.recordSifting(n, countOnes(detected), keyIdx, testIdx)
 	logger.Info.Printf("[Alice] sifting: %d detected, %d key bits, %d test bits", s.Stats.Detected, len(keyIdx), len(testIdx))
 	if len(keyIdx) == 0 || len(testIdx) == 0 {
@@ -612,7 +692,7 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 		return err
 	}
 	s.recordTest(aliceTest, bobTest, sec)
-	b := s.estimate(cfg.Source, cfg.Decoy, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
+	b := s.estimate(cfg.Source, cfg.Bound, cfg.Decoy, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
 	logger.Info.Printf("[Alice] error rate on %d test bits: %.2f%% (tolerance %.2f%%)", len(testIdx), 100*s.Stats.QBER, 100*sec.MaxQBER)
 	if err := b.verdict(); err != nil {
 		return err
@@ -730,6 +810,10 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 			return err
 		}
 	}
+	kb, tb := m.KeyBlock, m.TestBlock
+	if kb < 0 || tb < 0 || kb > cfg.MaxPhotons || tb > cfg.MaxPhotons || (cfg.Source == SourceDecoy && (kb == 0 || tb == 0)) {
+		return fmt.Errorf("%w: sample sizes %d and %d", ErrIncompatible, kb, tb)
+	}
 	if !cfg.NoAuth && m.PSKID != cfg.PSK.ID() {
 		return fmt.Errorf("%w: the peers have different pre-shared key pools", ErrIncompatible)
 	}
@@ -816,6 +900,22 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		}
 	}
 	keyIdx, testIdx := sift(basesFromBits(aliceBasisBits), bases, detected)
+	if kb > 0 || tb > 0 {
+		km, err := unpack(m.KeySel, len(keyIdx), "key sample mask")
+		if err != nil {
+			return err
+		}
+		tm, err := unpack(m.TestSel, len(testIdx), "test sample mask")
+		if err != nil {
+			return err
+		}
+		if countOnes(km) != kb || countOnes(tm) != tb {
+			return protocolErrorf("sample sizes %d/%d, expected %d/%d", countOnes(km), countOnes(tm), kb, tb)
+		}
+		keyIdx, testIdx = applyMask(keyIdx, km), applyMask(testIdx, tm)
+	} else if len(m.KeySel) != 0 || len(m.TestSel) != 0 {
+		return protocolErrorf("unexpected sample masks")
+	}
 	s.recordSifting(n, countOnes(detected), keyIdx, testIdx)
 	logger.Info.Printf("[Bob] sifting: %d key bits, %d test bits", len(keyIdx), len(testIdx))
 
@@ -836,7 +936,7 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		return err
 	}
 	s.recordTest(aliceTest, bobTest, sec)
-	b := s.estimate(cfg.Source, dp, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
+	b := s.estimate(cfg.Source, cfg.Bound, dp, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
 	logger.Info.Printf("[Bob] error rate on %d test bits: %.2f%%", len(testIdx), 100*s.Stats.QBER)
 	if _, err := cw.expect(msgDecision); err != nil {
 		return err

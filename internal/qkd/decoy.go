@@ -42,6 +42,35 @@ import (
 //   - Counts that are known to be non-negative are clamped at 0.
 const decoyFailureTerms = 31
 
+// DecoyBound selects how the finite-key bound is computed.
+type DecoyBound string
+
+const (
+	// BoundConservative (default): ε_sec/31 per failure event and a Serfling
+	// bound for the phase error rate (valid at zero errors too).
+	BoundConservative DecoyBound = "conservative"
+	// BoundPaper follows Lim et al. exactly: ε_sec/21 per event, the
+	// Fung–Ma–Chau function γ for the phase error rate (Eq. (5)) and
+	// 6·log2(21/ε_sec) in Eq. (1). γ is undefined when no bit error was seen
+	// among the single-photon events, then no key is made.
+	BoundPaper DecoyBound = "paper"
+)
+
+func (b DecoyBound) terms() int {
+	if b == BoundPaper {
+		return 21
+	}
+	return decoyFailureTerms
+}
+
+// Validate checks the value.
+func (b DecoyBound) Validate() error {
+	if b != BoundConservative && b != BoundPaper {
+		return fmt.Errorf("unknown bound %q (use conservative or paper)", b)
+	}
+	return nil
+}
+
 // decoyCounts are the observed statistics.
 type decoyCounts struct {
 	nX, nZ, mZ [3]int
@@ -56,6 +85,8 @@ type decoyResult struct {
 	v1Z       ival.I // upper bound: bit errors among single-photon events (test basis)
 	phi       ival.I // upper bound: phase error rate of single-photon key events
 	sec       SecurityParams
+	mode      DecoyBound
+	why       string // reason if !ok
 	eps, logE ival.I // ε and ln(1/ε)
 }
 
@@ -69,11 +100,11 @@ func decoyLower(n [3]int, d DecoyParams, logE ival.I) (s0, s1 ival.I) {
 	if nt == 0 {
 		return zero, zero
 	}
-	p := d.probs()
+	p := d.probsI()
 	var mu, f [3]ival.I
 	for k := 0; k < 3; k++ {
 		mu[k] = ival.Float(d.Mu[k])
-		f[k] = ival.Exp(mu[k]).Div(ival.Float(p[k]))
+		f[k] = ival.Exp(mu[k]).Div(p[k])
 	}
 	delta := ival.Sqrt(ival.Int(int64(nt)).Div(ival.Int(2)).Mul(logE))
 	var nPlus, nMinus [3]ival.I
@@ -85,8 +116,8 @@ func decoyLower(n [3]int, d DecoyParams, logE ival.I) (s0, s1 ival.I) {
 	tau0, tau1 := ival.Int(0), ival.Int(0)
 	for k := 0; k < 3; k++ {
 		e := ival.Exp(mu[k].Neg())
-		tau0 = tau0.Add(ival.Float(p[k]).Mul(e))
-		tau1 = tau1.Add(ival.Float(p[k]).Mul(mu[k]).Mul(e))
+		tau0 = tau0.Add(p[k].Mul(e))
+		tau1 = tau1.Add(p[k].Mul(mu[k]).Mul(e))
 	}
 	m1, m2, m3 := mu[0], mu[1], mu[2]
 
@@ -103,15 +134,15 @@ func decoyLower(n [3]int, d DecoyParams, logE ival.I) (s0, s1 ival.I) {
 }
 
 // decoyEstimate runs the decoy-state analysis on the observed statistics.
-func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams) decoyResult {
-	r := decoyResult{sec: sec}
-	r.eps = ival.Float(sec.EpsSec).Div(ival.Int(decoyFailureTerms))
+func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams, mode DecoyBound) decoyResult {
+	r := decoyResult{sec: sec, mode: mode}
+	r.eps = ival.Float(sec.EpsSec).Div(ival.Int(int64(mode.terms())))
 	r.logE = ival.Ln(ival.Int(1).Div(r.eps))
 	r.s0X, r.s1X = decoyLower(c.nX, d, r.logE)
 	r.s0Z, r.s1Z = decoyLower(c.nZ, d, r.logE)
 
 	// Eq. (4): v_{Z,1} <= τ1 (m⁺_{Z,μ2} − m⁻_{Z,μ3}) / (μ2 − μ3).
-	p := d.probs()
+	p := d.probsI()
 	mt := sum3(c.mZ)
 	delta := ival.Int(0)
 	if mt > 0 {
@@ -121,30 +152,55 @@ func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams) decoyResult
 	var mPlus, mMinus [3]ival.I
 	for k := 0; k < 3; k++ {
 		mu[k] = ival.Float(d.Mu[k])
-		f := ival.Exp(mu[k]).Div(ival.Float(p[k]))
+		f := ival.Exp(mu[k]).Div(p[k])
 		cnt := ival.Int(int64(c.mZ[k]))
 		mPlus[k] = f.Mul(cnt.Add(delta))
 		mMinus[k] = f.Mul(cnt.Sub(delta)).Max0()
 	}
 	tau1 := ival.Int(0)
 	for k := 0; k < 3; k++ {
-		tau1 = tau1.Add(ival.Float(p[k]).Mul(mu[k]).Mul(ival.Exp(mu[k].Neg())))
+		tau1 = tau1.Add(p[k].Mul(mu[k]).Mul(ival.Exp(mu[k].Neg())))
 	}
 	r.v1Z = tau1.Mul(mPlus[1].Sub(mMinus[2])).Div(mu[1].Sub(mu[2])).Max0()
 
 	if !r.s1Z.LoPositive() || !r.s1X.LoPositive() {
+		r.why = "too few single-photon events to estimate the phase error rate"
 		return r
 	}
-	// Phase error rate of the key-basis single-photon events (Eq. (5)), with
-	// the Serfling bound: the test-basis single-photon events (c of them) are a
-	// random sample of all c + d single-photon events, d being the key-basis
-	// ones. With probability ≥ 1 − ε,
-	//   phase error rate (key) ≤ bit error rate (test) + μ,
-	//   μ = sqrt( (c+d)/(c·d) · (c+1)/c · ½ ln(1/ε) ).
-	// μ falls when c or d grows, so the lower bounds of c and d are safe.
+	// c and d are the lower bounds of the numbers of test-basis and key-basis
+	// single-photon events. Both bounds on the phase error fall when c or d
+	// grows, so using the lower bounds as exact numbers is safe.
 	cI := ival.I{Lo: r.s1Z.Lo, Hi: r.s1Z.Lo}
 	dI := ival.I{Lo: r.s1X.Lo, Hi: r.s1X.Lo}
-	b := r.v1Z.Div(cI)
+	b := r.v1Z.Div(cI) // upper bound on the bit error rate of the test single photons
+	if mode == BoundPaper {
+		// Eq. (5): φ ≤ b + γ(ε, b, c, d), with
+		//   γ = sqrt( (c+d)(1−b)b / (c d ln 2) · log2( (c+d)/(c d (1−b) b) · 1/ε² ) ).
+		// γ grows with b for b ≤ ½ (the argument x = b(1−b) of x·log(B/x)
+		// increases while x < B/e), so the upper end of b gives an upper bound.
+		half := ival.Float(0.5)
+		if b.Hi.Cmp(half.Lo) >= 0 {
+			r.why = "single-photon bit error rate bound is not below 1/2"
+			return r
+		}
+		bh := ival.I{Lo: b.Hi, Hi: b.Hi}
+		if bh.Hi.Sign() <= 0 {
+			r.why = "no bit error among the single-photon events: γ of the paper is undefined (use the conservative bound)"
+			return r
+		}
+		x := bh.Mul(ival.Int(1).Sub(bh))
+		cd := cI.Mul(dI)
+		arg := cI.Add(dI).Div(cd.Mul(x)).Div(r.eps.Mul(r.eps))
+		g2 := cI.Add(dI).Mul(x).Div(cd.Mul(ival.Ln(ival.Int(2)))).Mul(ival.Log2(arg))
+		r.phi = b.Add(ival.Sqrt(g2))
+		r.ok = true
+		return r
+	}
+	// Serfling bound for sampling without replacement: the test-basis
+	// single-photon events (c of them) are a random sample of all c + d
+	// single-photon events. With probability ≥ 1 − ε,
+	//   phase error rate (key) ≤ bit error rate (test) + μ,
+	//   μ = sqrt( (c+d)/(c·d) · (c+1)/c · ½ ln(1/ε) ).
 	mu2 := ival.Sqrt(cI.Add(dI).Div(cI.Mul(dI)).Mul(cI.Add(ival.Int(1))).Div(cI).Mul(r.logE).Div(ival.Int(2)))
 	r.phi = b.Add(mu2)
 	r.ok = true
@@ -155,7 +211,7 @@ func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams) decoyResult
 func (r decoyResult) verdict() error {
 	switch {
 	case !r.ok:
-		return fmt.Errorf("%w: too few single-photon events to estimate the phase error rate", ErrNotEnoughKey)
+		return fmt.Errorf("%w: %s", ErrNotEnoughKey, r.why)
 	case !r.phi.HiLess(r.sec.MaxQBER):
 		return ErrEavesdropperDetected
 	}
@@ -174,7 +230,7 @@ func (r decoyResult) keyLength(leakEC int, epsCor float64) int {
 	s0 := ival.I{Lo: r.s0X.Lo, Hi: r.s0X.Lo}
 	s1 := ival.I{Lo: r.s1X.Lo, Hi: r.s1X.Lo}
 	h := binaryEntropyUpper(r.phi)
-	pen1 := ival.Int(6).Mul(ival.Log2(ival.Int(decoyFailureTerms).Div(ival.Float(r.sec.EpsSec))))
+	pen1 := ival.Int(6).Mul(ival.Log2(ival.Int(int64(r.mode.terms())).Div(ival.Float(r.sec.EpsSec))))
 	pen2 := ival.Log2(ival.Int(2).Div(ival.Float(epsCor)))
 	v := s0.Add(s1.Mul(ival.Int(1).Sub(h))).Sub(ival.Int(int64(leakEC))).Sub(pen1).Sub(pen2)
 	return wholeBytes(v.FloorLo())

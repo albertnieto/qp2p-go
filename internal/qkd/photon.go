@@ -1,11 +1,12 @@
 package qkd
 
 import (
-	"crypto/rand"
 	"fmt"
 	"math"
 	mrand "math/rand/v2"
 	"sync"
+
+	"github.com/albertnieto/qp2p-go/internal/ival"
 )
 
 // Basis is the way a photon is prepared or measured.
@@ -76,7 +77,7 @@ func measureAngle(theta, angle int) uint8 {
 		return 1
 	}
 	c := math.Cos(float64(d) * math.Pi / halfTurn)
-	if randomFloat() < c*c {
+	if bernoulli(c * c) {
 		return 0
 	}
 	return 1
@@ -150,34 +151,35 @@ func (d DecoyParams) Validate() error {
 	return nil
 }
 
+// sampleIntensity draws the intensity index with the exact probabilities
+// P[0], P[1] and 1 − P[0] − P[1].
 func (d DecoyParams) sampleIntensity() int {
-	u := randomFloat()
-	p := d.probs()
-	switch {
-	case u < p[0]:
-		return 0
-	case u < p[0]+p[1]:
-		return 1
-	}
-	return 2
+	return intensitySampler(d.P[0], d.P[1]).sample()
 }
 
-// poisson returns a Poisson(mu) random number by inverse transform sampling.
-// The only approximation is the 53-bit resolution of the uniform number.
-func poisson(mu float64) uint16 {
-	if mu == 0 {
-		return 0
+// probsI returns the three probabilities as exact intervals; the third is
+// 1 − P[0] − P[1] computed without rounding.
+func (d DecoyParams) probsI() [3]ival.I {
+	p0, p1 := ival.Float(d.P[0]), ival.Float(d.P[1])
+	return [3]ival.I{p0, p1, ival.Int(1).Sub(p0).Sub(p1)}
+}
+
+var (
+	intensityMu    sync.Mutex
+	intensityCache = map[[2]float64]*discrete{}
+)
+
+func intensitySampler(p0, p1 float64) *discrete {
+	intensityMu.Lock()
+	defer intensityMu.Unlock()
+	key := [2]float64{p0, p1}
+	if d, ok := intensityCache[key]; ok {
+		return d
 	}
-	u := randomFloat()
-	p := math.Exp(-mu)
-	cdf := p
-	n := 0
-	for u >= cdf && n < 1000 {
-		n++
-		p *= mu / float64(n)
-		cdf += p
-	}
-	return uint16(n)
+	a, b := ival.Float(p0), ival.Float(p1)
+	d := newDiscrete([]ival.I{a, a.Add(b)})
+	intensityCache[key] = d
+	return d
 }
 
 // --- fiber and detectors ---
@@ -219,13 +221,13 @@ func (o ChannelOptions) Transmit(pulses []Pulse) []Pulse {
 		if t < 1 {
 			kept := uint16(0)
 			for j := uint16(0); j < p.N; j++ {
-				if randomFloat() < t {
+				if bernoulli(t) {
 					kept++
 				}
 			}
 			p.N = kept
 		}
-		if p.N > 0 && o.Noise > 0 && randomFloat() < o.Noise {
+		if p.N > 0 && o.Noise > 0 && bernoulli(o.Noise) {
 			p.Angle = (p.Angle + 9000) % halfTurn
 		}
 		out[i] = p
@@ -284,13 +286,13 @@ func (d DetectorOptions) Detect(p Pulse, basis Basis) (bit uint8, ok bool) {
 	}
 	var click [2]bool
 	for j := uint16(0); j < p.N && !(click[0] && click[1]); j++ {
-		if eff >= 1 || randomFloat() < eff {
+		if bernoulli(eff) {
 			click[measureAngle(int(p.Angle), basis.angle())] = true
 		}
 	}
 	if d.DarkCount > 0 {
 		for i := range click {
-			if randomFloat() < d.DarkCount {
+			if bernoulli(d.DarkCount) {
 				click[i] = true
 			}
 		}
@@ -304,70 +306,6 @@ func (d DetectorOptions) Detect(p Pulse, basis Basis) (bit uint8, ok bool) {
 		return 1, true
 	}
 	return 0, false
-}
-
-// --- randomness ---
-//
-// Secret bit strings (key bits, seeds) are drawn from crypto/rand in bulk. The
-// many small random choices of the physical simulation (photon number, loss,
-// detection) use a ChaCha8 stream generator seeded once from crypto/rand: it is a
-// cryptographically strong stream cipher and much faster than one system call
-// per number.
-
-var (
-	streamMu sync.Mutex
-	stream   = newStream()
-)
-
-func newStream() *mrand.ChaCha8 {
-	var seed [32]byte
-	if _, err := rand.Read(seed[:]); err != nil {
-		panic(fmt.Sprintf("crypto/rand failed: %v", err))
-	}
-	return mrand.NewChaCha8(seed)
-}
-
-func streamUint64() uint64 {
-	streamMu.Lock()
-	defer streamMu.Unlock()
-	return stream.Uint64()
-}
-
-func randomBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(fmt.Sprintf("crypto/rand failed: %v", err))
-	}
-	return b
-}
-
-func randomBit() uint8 { return uint8(streamUint64() & 1) }
-
-func randomBits(n int) []uint8 {
-	b := randomBytes(n)
-	for i := range b {
-		b[i] &= 1
-	}
-	return b
-}
-
-// randomBases picks each basis independently: TestBasis with probability
-// pTest, KeyBasis otherwise.
-func randomBases(n int, pTest float64) []Basis {
-	out := make([]Basis, n)
-	for i := range out {
-		if randomFloat() < pTest {
-			out[i] = TestBasis
-		} else {
-			out[i] = KeyBasis
-		}
-	}
-	return out
-}
-
-// randomFloat returns a uniform number in [0, 1).
-func randomFloat() float64 {
-	return float64(streamUint64()>>11) / float64(uint64(1)<<53)
 }
 
 // seededPerm returns a permutation of 0..n-1 derived from a public 32-byte

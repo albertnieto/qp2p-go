@@ -14,7 +14,7 @@ import (
 
 // ProtocolVersion is sent in the hello message. Peers with different versions
 // refuse to talk.
-const ProtocolVersion = 3
+const ProtocolVersion = 4
 
 // MaxMessageSize is the largest message (one JSON line) accepted from a peer.
 const MaxMessageSize = 64 << 20
@@ -59,7 +59,15 @@ type message struct {
 	Source  string    `json:"source,omitempty"`
 	Mu      []float64 `json:"mu,omitempty"`
 	PInt    []float64 `json:"p_int,omitempty"`
-	Pulses  []byte    `json:"pulses,omitempty"` // 4 bytes per pulse: photon number, angle
+	Bound   string    `json:"bound,omitempty"`
+	// KeyBlock and TestBlock are the fixed sample sizes (0 = use everything).
+	KeyBlock  int `json:"key_block,omitempty"`
+	TestBlock int `json:"test_block,omitempty"`
+	// KeySel and TestSel mark which sifted positions Alice put into the
+	// samples (one bit per sifted slot).
+	KeySel  []byte `json:"key_sel,omitempty"`
+	TestSel []byte `json:"test_sel,omitempty"`
+	Pulses  []byte `json:"pulses,omitempty"` // 4 bytes per pulse: photon number, angle
 	// Fiber is simulation metadata: the fiber the pulses cross. The receiver
 	// applies it (so a spy standing at Alice's end can replace it).
 	Fiber       *ChannelOptions `json:"fiber,omitempty"`

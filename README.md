@@ -92,6 +92,7 @@ Run `go run ./cmd/qkd <command> -h` for all flags. The main ones:
 | `-noise P` | connect, demo | chance the fiber flips a photon |
 | `-efficiency`, `-dark` | listen, demo | detector efficiency and dark counts |
 | `-basis-mismatch P` | listen, demo | make the detector favor one basis (the monitor should catch it) |
+| `-bound conservative\|paper`, `-key-block`, `-test-block` | connect, listen, demo | decoy key length bound and the fixed sample sizes n_X, n_Z |
 | `-max-qber`, `-eps-sec`, `-eps-cor` | listen, connect | security parameters (defaults 5% single / 11% decoy, 1e-10, 1e-15) |
 | `-cipher aes\|otp` | listen, connect, demo | message encryption |
 | `-attack`, `-fraction`, `-tamper` | eve, demo | spy behavior |
@@ -108,6 +109,10 @@ for the key.
 go run ./cmd/qkd demo -source decoy -km 10 -noise 0.01          # works, shows the bounds
 go run ./cmd/qkd demo -source decoy -km 10 -eve -attack pns     # the spy causes no errors, but no key is made
 ```
+
+`-bound paper` uses the formulas of the paper exactly; the default is a more
+conservative variant. `THREAT_MODEL.md` lists every assumption and which test
+covers it.
 
 Decoy mode needs millions of pulses per session (about 4 million by default)
 and gives no key at long distances. The analysis includes my own conservative

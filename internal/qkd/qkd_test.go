@@ -161,7 +161,7 @@ func TestCascadeFixesErrors(t *testing.T) {
 		alice := randomBits(n)
 		bob := append([]uint8(nil), alice...)
 		for i := range bob {
-			if randomFloat() < qber {
+			if bernoulli(qber) {
 				bob[i] ^= 1
 			}
 		}

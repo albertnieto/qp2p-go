@@ -92,15 +92,18 @@ type EveStats struct {
 type Eve struct {
 	cfg EveConfig
 
-	mu        sync.Mutex
-	stats     EveStats
-	guess     []int8  // per slot: Eve's guess of Alice's bit, -1 if not attacked
-	kept      []int32 // PNS: angle of the photon Eve kept per slot, -1 if none
-	helloMu   []float64
-	helloP    []float64
-	bobBases  []uint8
-	detected  []uint8
-	alicBases []uint8
+	mu                    sync.Mutex
+	stats                 EveStats
+	guess                 []int8  // per slot: Eve's guess of Alice's bit, -1 if not attacked
+	kept                  []int32 // PNS: angle of the photon Eve kept per slot, -1 if none
+	helloMu               []float64
+	helloP                []float64
+	bobBases              []uint8
+	detected              []uint8
+	alicBases             []uint8
+	selKeyRaw, selTestRaw []byte
+	keySel                []uint8 // Alice's sample masks over the sifted slots (nil = all)
+	testSel               []uint8
 }
 
 // NewEve returns an eavesdropper with the given configuration.
@@ -142,7 +145,7 @@ func (e *Eve) attack(ps []Pulse, fiber ChannelOptions) ([]Pulse, ChannelOptions)
 			if p.N >= 2 {
 				attacked++
 				kept[i] = int32(p.Angle)
-				if randomFloat() < sendProb {
+				if bernoulli(sendProb) {
 					out[i].N = p.N - 1
 				} else {
 					out[i].N = 0
@@ -152,7 +155,7 @@ func (e *Eve) attack(ps []Pulse, fiber ChannelOptions) ([]Pulse, ChannelOptions)
 			}
 			continue
 		}
-		if e.cfg.Fraction < 1 && randomFloat() >= e.cfg.Fraction {
+		if e.cfg.Fraction < 1 && !bernoulli(e.cfg.Fraction) {
 			continue
 		}
 		attacked++
@@ -333,6 +336,8 @@ func (e *Eve) aliceHook(line []byte) []byte {
 	case msgBases:
 		if b, err := bitutil.Unpack(m.Bases, m.Count); err == nil {
 			e.alicBases = b
+			e.keySel, e.testSel = nil, nil
+			e.selKeyRaw, e.selTestRaw = m.KeySel, m.TestSel
 		}
 	case msgTest:
 		e.scoreTestBits(m)
@@ -356,15 +361,41 @@ func (e *Eve) scoreTestBits(m message) {
 			e.guess[i] = int8(Measure(Pulse{N: 1, Angle: uint16(e.kept[i])}, Basis(e.alicBases[i])))
 		}
 	}
-	j := 0
+	nk, nt := 0, 0
+	for i := 0; i < n; i++ {
+		if e.detected[i] == 1 && e.alicBases[i] == e.bobBases[i] {
+			if Basis(e.alicBases[i]) == KeyBasis {
+				nk++
+			} else {
+				nt++
+			}
+		}
+	}
+	var keySel, testSel []uint8
+	if len(e.selKeyRaw) > 0 || len(e.selTestRaw) > 0 {
+		var err1, err2 error
+		keySel, err1 = bitutil.Unpack(e.selKeyRaw, nk)
+		testSel, err2 = bitutil.Unpack(e.selTestRaw, nt)
+		if err1 != nil || err2 != nil {
+			return
+		}
+	}
+	j, ki, ti := 0, 0, 0
 	for i := 0; i < n; i++ {
 		if e.detected[i] == 0 || e.alicBases[i] != e.bobBases[i] {
 			continue
 		}
 		if Basis(e.alicBases[i]) == KeyBasis {
-			if e.guess[i] >= 0 {
+			sel := keySel == nil || keySel[ki] == 1
+			ki++
+			if sel && e.guess[i] >= 0 {
 				e.stats.KeyBitsAttacked++
 			}
+			continue
+		}
+		sel := testSel == nil || testSel[ti] == 1
+		ti++
+		if !sel {
 			continue
 		}
 		if j >= len(alice) {

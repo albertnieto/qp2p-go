@@ -138,6 +138,10 @@ func (c *common) config() (qkd.Config, error) {
 func addFiber(fs *flag.FlagSet, cfg *qkd.Config) {
 	fs.IntVar(&cfg.Photons, "photons", 0, "number of pulses to send (default 131072, or 4194304 for -source decoy)")
 	fs.Float64Var(&cfg.TestBasisProb, "test-prob", 0, "chance that a pulse uses the test basis (default 0.3)")
+	bound := (*string)(&cfg.Bound)
+	fs.StringVar(bound, "bound", "conservative", "decoy key length bound: conservative or paper (Lim et al. exactly)")
+	fs.IntVar(&cfg.KeyBlock, "key-block", 0, "number of key-basis detections analysed (n_X; default 200000 for decoy, 0 = all for single)")
+	fs.IntVar(&cfg.TestBlock, "test-block", 0, "number of test-basis detections analysed (n_Z; default 40000 for decoy, 0 = all for single)")
 	src := (*string)(&cfg.Source)
 	fs.StringVar(src, "source", "single", "light source: single (ideal single photons) or decoy (weak laser with decoy states)")
 	fs.Float64Var(&cfg.Channel.DistanceKm, "km", 0, "fiber length in km")

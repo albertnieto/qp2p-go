@@ -159,15 +159,26 @@ nobody has reviewed them:
    `s_{Z,1}` test single-photon events plus
    `sqrt((c+d)/(cd) · (c+1)/c · ½ ln(1/ε))` with `c = s_{Z,1}`, `d = s_{X,1}`
    (both lower bounds).
-3. **All detections are used.** The paper fixes the block size in advance. Here
-   the block is whatever Bob detected. Detection counts depend only on public
-   statistics, but this is a simplification I did not prove.
+3. **Fixed sample sizes.** n_X and n_Z are set in advance (`-key-block`,
+   `-test-block`, defaults 200000 and 40000). After sifting, Alice picks a
+   uniformly random subset of exactly these sizes (exact Fisher–Yates with
+   `crypto/rand`) and sends it as a bit mask; Bob checks the sizes. Sizes never
+   depend on the data. The paper does not say how fixed totals give the fixed
+   per-intensity numbers it assumes; I use the realized per-intensity counts of
+   the subset in the Hoeffding terms and did not prove this matches the paper.
 4. **Clamping.** Known non-negative counts are clamped at zero.
+
+`-bound paper` switches to the paper's own choices: ε_sec/21, the function γ
+of Fung, Ma and Chau (Eq. (5)) and 6·log2(21/ε_sec). It refuses to make a key
+when no bit error is seen among the single-photon events, where γ is undefined.
+Differences 1 and 2 above then disappear; the sample sizes (3) stay.
 
 All arithmetic runs in interval arithmetic (§3c): each result is an interval
 guaranteed to contain the true value, and the key length uses the lower end.
 
-**Tests.** `TestDecoyBoundsAreSound` simulates the whole source, fiber and
+**Tests.** `TestPaperBound` checks the paper mode (soundness, key, refusal at zero
+errors, PNS). `TestDecoyKeyLengthMonotone` checks that more leakage, more
+errors or fewer detections never lengthen the key. `TestDecoyBoundsAreSound` simulates the whole source, fiber and
 detectors and checks that the lower bounds `s_{X,0}`, `s_{X,1}` never exceed the
 true number of vacuum and single-photon events. `TestDecoyBoundIsReasonablyTight`
 checks the bound uses most (>70%) of the true single-photon events at 10 km.
@@ -187,7 +198,18 @@ blocks give no key: the bound needs many events per intensity.
   remainders. `secretKeyLength` and the decoy bound compute with intervals and
   use the safe end, so floating-point rounding cannot make the key longer than
   the formulas allow. Abort thresholds are compared exactly (`big.Rat`).
-  Float64 values appear only in displays and in the sampling of the simulation.
+  Float64 values appear only in displays and as the probabilities of the
+  simulation.
+* `internal/ival/ref_test.go` checks `Exp`, `Ln`, `Log2`, `Sqrt` and the
+  operations on thousands of random inputs against independent 1200-bit
+  references written without any code from the package: the true value must be
+  inside the interval, and the width must stay below 2^-197 (relative).
+* Random choices (§6) use `crypto/rand` only. `bernoulli(p)` is exact for the
+  float64 value p: it compares a 64-bit random word with ⌊p·2^64⌋ and resolves
+  the fractional part by repeating the experiment with it. Poisson and
+  intensity choices compare random words with interval CDF values and refine
+  with more words in the rare close case. Deviation from the ideal
+  distribution: at most 2^-128 per pulse (the Poisson tail cut).
 * `uhash` computes Wegman–Carter tags in GF(2^127−1) with fixed-size limbs and
   `bits.Mul64/Add64/Sub64` and mask-based reduction, without `math/big`, so the
   tag arithmetic has no secret-dependent branches or memory addresses. A test
@@ -277,8 +299,10 @@ measurement-device-independent QKD) are not simulated.
 
 These are real gaps. Please open issues or pull requests.
 
+0. See [THREAT_MODEL.md](THREAT_MODEL.md) for every assumption, the code that
+   relies on it, and its tests.
 1. **Not audited.** Nobody outside this repository has reviewed this code, the
-   deviations in §3b (31 terms, Serfling, all detections used) or the
+   deviations in §3b (31 terms, Serfling, the use of realized subset counts) or the
    simulation of the weak laser. A security claim needs a review by people who
    know the decoy-state analysis.
 2. **Side channels are only partly covered.** The detector monitor (§6) catches
@@ -290,8 +314,8 @@ These are real gaps. Please open issues or pull requests.
    modeled with ideal phase randomization, an exact Poisson photon number and
    exact intensities. Real lasers have intensity fluctuations and correlations
    that the analysis does not cover. Random numbers for the simulated physics
-   come from ChaCha8 (seeded from `crypto/rand`) with 53-bit floating-point
-   sampling; bulk secret bits use `crypto/rand`.
+   come from `crypto/rand`, sampled exactly (§3c); the physics itself is
+   float64 (the Malus-law probability cos²θ has rounding error about 2^-52).
 4. **Timing.** Tag arithmetic is written without secret-dependent branches
    (§3c), but the rest (Toeplitz, Cascade, AES via the Go library) is not
    written or tested to be constant-time.
