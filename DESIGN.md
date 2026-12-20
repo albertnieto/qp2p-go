@@ -21,7 +21,7 @@ key, and the **test basis** (`x`, 45°/135°) measures the error rate. Each
 photon and each detection uses the test basis with probability
 `TestBasisProb` (default 0.3). The paper's optimum is `p_x = 1/(1+√(k/n))`.
 
-Steps (message names in `internal/qkd/wire.go`):
+Steps (message names in `pkg/qkd/wire.go`):
 
 | # | Step | Who sees what |
 |---|------|---------------|
@@ -46,7 +46,7 @@ With `n` raw bits, `k` test bits, `leak_EC` bits revealed by error correction:
 ```
 
 with `q = 1` (ideal single-photon source) and `h` the truncated binary entropy.
-This is Eq. (2) of the paper. See `internal/qkd/finitekey.go`; the unit test
+This is Eq. (2) of the paper. See `pkg/qkd/finitekey.go`; the unit test
 compares one value with an independent Python calculation.
 
 Notes on how it is applied:
@@ -96,7 +96,7 @@ A man in the middle on the classical channel can impersonate both peers, so BB84
 is only secure with authenticated classical messages. We use
 **Wegman–Carter** authentication with information-theoretic security:
 
-* Both peers hold an identical **pre-shared pool** (`internal/psk`), created once
+* Both peers hold an identical **pre-shared pool** (`pkg/psk`), created once
   with `qkd psk` and copied over a trusted path.
 * Each session takes 48 bytes: `r` (hash point), `s_A`, `s_B` (one-time masks).
   Both peers announce their pool position in `hello` and both start at the larger
@@ -193,7 +193,7 @@ blocks give no key: the bound needs many events per intensity.
 
 **Independent check.** `tools/refcheck.py` re-implements Tomamichel Eq. (2) and
 the decoy bound (both modes) in 100-digit decimal arithmetic with no code from
-the Go program, and writes `internal/qkd/testdata/reference.json` (40 single and
+the Go program, and writes `pkg/qkd/testdata/reference.json` (40 single and
 80 decoy random cases). `TestMatchesIndependentReference` checks that the Go
 program refuses and accepts the same cases, matches the numbers to 1e-9, gets
 the same single-photon key lengths exactly, and never a longer decoy key (at

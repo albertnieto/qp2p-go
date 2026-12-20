@@ -18,8 +18,8 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/albertnieto/qp2p-go/internal/psk"
-	"github.com/albertnieto/qp2p-go/internal/qkd"
+	"github.com/albertnieto/qp2p-go/pkg/psk"
+	"github.com/albertnieto/qp2p-go/pkg/qkd"
 )
 
 // LinkConfig describes one fiber link between two nodes.

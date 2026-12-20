@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/albertnieto/qp2p-go/internal/qkd"
+	"github.com/albertnieto/qp2p-go/pkg/qkd"
 )
 
 func build(t *testing.T) *Network {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/albertnieto/qp2p-go/internal/psk"
+	"github.com/albertnieto/qp2p-go/pkg/psk"
 )
 
 // --- physics ---------------------------------------------------------------

@@ -9,7 +9,7 @@ from the Go program:
   * the Serfling variant used by default        (decoy, "conservative" mode)
 
 and writes random test cases with the results to
-internal/qkd/testdata/reference.json. `go test ./internal/qkd -run Reference`
+pkg/qkd/testdata/reference.json. `go test ./pkg/qkd -run Reference`
 reads that file and checks that the Go program gives the same numbers.
 
 Usage: python3 tools/refcheck.py [seed]
@@ -108,7 +108,7 @@ def main():
         for mode in ("conservative", "paper"):
             case[mode] = decoy({"nX": nX, "nZ": nZ, "mZ": mZ}, mu, p, leak, D("1e-10"), D("1e-15"), mode)
         cases.append(case)
-    json.dump(cases, open("internal/qkd/testdata/reference.json", "w"), indent=1)
+    json.dump(cases, open("pkg/qkd/testdata/reference.json", "w"), indent=1)
     ok = sum(1 for c in cases if c["kind"] == "decoy" and c["conservative"])
     print(f"wrote {len(cases)} cases ({ok} decoy cases with a key estimate)")
 

@@ -20,9 +20,9 @@ import (
 	"time"
 
 	"github.com/albertnieto/qp2p-go/internal/network"
-	"github.com/albertnieto/qp2p-go/internal/psk"
-	"github.com/albertnieto/qp2p-go/internal/qkd"
 	"github.com/albertnieto/qp2p-go/pkg/logger"
+	"github.com/albertnieto/qp2p-go/pkg/psk"
+	"github.com/albertnieto/qp2p-go/pkg/qkd"
 )
 
 const usage = `qkd - simulated quantum key distribution (BB84) between peers

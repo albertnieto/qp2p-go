@@ -142,17 +142,34 @@ reviewed by anyone else.
 
 Details and formulas: [DESIGN.md](DESIGN.md).
 
+## Use as a Go library
+
+```go
+import (
+    "github.com/albertnieto/qp2p-go/pkg/psk"
+    "github.com/albertnieto/qp2p-go/pkg/qkd"
+)
+```
+
+`qkd.Initiate` (Alice) and `qkd.Accept` (Bob) take two connections (quantum and
+classical) and a `qkd.Config`, run the whole protocol and return a `*qkd.Session`
+with `Key()`, `Stats`, and encrypted `Send` / `Receive`. See the runnable
+examples in `pkg/qkd/example_test.go` and the package documentation
+(`go doc ./pkg/qkd`). `qkd.Plan` suggests settings for a decoy-state link.
+
 ## Project layout
 
 ```
 cmd/qkd/            command-line program
-internal/qkd/       protocol (photons, sessions, Cascade, finite-key bound, Eve)
+pkg/qkd/            protocol (photons, sessions, Cascade, finite-key bound, Eve, planner)
+pkg/psk/            pre-shared key pool
+pkg/logger/         loggers
 internal/uhash/     Toeplitz hashing and polynomial (Wegman–Carter) tags
 internal/otp/       one-time-pad messaging
-internal/psk/       pre-shared key pool
+internal/ival/      interval arithmetic
 internal/network/   trusted-relay network
 internal/bitutil/   bit packing
-pkg/logger/         loggers
+tools/refcheck.py   independent reference for the key-length formulas
 ```
 
 ## Tests
@@ -160,7 +177,7 @@ pkg/logger/         loggers
 ```sh
 go test ./...
 go test -race ./...
-go test -run=^$ -fuzz=FuzzPeerInput -fuzztime=30s ./internal/qkd/
+go test -run=^$ -fuzz=FuzzPeerInput -fuzztime=30s ./pkg/qkd/
 ```
 
 The tests check, among others: the Malus law and attack error rates, the key

@@ -20,7 +20,7 @@ access to the laboratories of Alice and Bob.
 
 | # | Assumption | Where used | What happens if it fails | Test / check |
 | - | --- | --- | --- | --- |
-| A1 | The first pre-shared key pool is shared in a trusted way. | `internal/psk`, `uhash` tags | Eve can impersonate; no protocol can avoid this. | `TestTamperingIsDetectedOnlyWithAuth` |
+| A1 | The first pre-shared key pool is shared in a trusted way. | `pkg/psk`, `uhash` tags | Eve can impersonate; no protocol can avoid this. | `TestTamperingIsDetectedOnlyWithAuth` |
 | A2 | Alice and Bob each use every pool key bits once. | `psk.Pool`, `finish` | Tag forgery bound `ForgeryBound` no longer holds. | `psk` tests: key bytes are deleted when taken |
 | A3 | Alice's source emits one photon per pulse (single mode), or a phase-randomized Poisson source with exactly the announced intensities (decoy mode). | `photon.go`, `decoy.go` | Single mode: PNS gives Eve the key. Decoy mode: the bound is wrong if intensities fluctuate. | `TestPoissonDistribution`, `TestIntensityDistribution`, `TestPNSAttackLeavesNoKey`, `TestDecoyExchangePNSAttackFails` |
 | A4 | Bob's detection probability does not depend on his basis. | proofs of both bounds | The bound is invalid. | `detectorSymmetric` monitor: `TestDetectorMismatchDetected`, `TestDetectorSymmetricStatistic`. It only notices a bias above about 7 standard errors. |

@@ -14,9 +14,9 @@ import (
 
 	"github.com/albertnieto/qp2p-go/internal/bitutil"
 	"github.com/albertnieto/qp2p-go/internal/otp"
-	"github.com/albertnieto/qp2p-go/internal/psk"
 	"github.com/albertnieto/qp2p-go/internal/uhash"
 	"github.com/albertnieto/qp2p-go/pkg/logger"
+	"github.com/albertnieto/qp2p-go/pkg/psk"
 )
 
 // Default settings.
