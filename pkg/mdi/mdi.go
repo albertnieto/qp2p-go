@@ -20,12 +20,12 @@
 // the Bell states into one stream, and has had no outside review. Treat its
 // numbers as an illustration, not a security claim.
 //
-// Result so far: the bounds are sound in every test (never on the wrong side
-// of the true value, and dishonest Charlies get no key). But they are loose:
-// with the default intensities, even with exact expected counts for 1e12
-// pulses the phase-error bound is about 0.25, above the 0.11 tolerance, so no
-// key is certified. Getting a key needs the paper's tighter analysis or a
-// better choice of intensities.
+// Result: with the default intensities, an honest relay with 30% transmittance
+// per arm gives a certified key of about 0.9 Mbit at 3e11 pulses and 5.7 Mbit
+// at 1e12 pulses (counts at their expected values, with all finite-size
+// intervals applied). Below 1e11 pulses the bounds give no key. This is a
+// long run (1e12 pulses is about four hours at 75 MHz). Noisy relays and
+// relays that let multi-photon events succeed get no key.
 package mdi
 
 import (
@@ -48,9 +48,14 @@ type Params struct {
 	Pulses int
 }
 
-// DefaultParams returns intensities (0.5, 0.1, 0), basis probability ½.
+// DefaultParams returns intensities (0.15, 0.05, 0.005) chosen with
+// probabilities (0.7, 0.15, 0.15), and basis probability ½. They were found by
+// a coarse search with the honest model at 1e12 pulses; the quality of the
+// bounds depends strongly on them (the intensities of the qkd package, meant
+// for one sender, give a phase error bound of 25% here).
 func DefaultParams() Params {
-	return Params{Decoy: qkd.DefaultDecoyParams(), ZProb: 0.5, EtaA: 1, EtaB: 1, Pulses: 1 << 22}
+	d := qkd.DecoyParams{Mu: [3]float64{0.15, 0.05, 0.005}, P: [3]float64{0.7, 0.15, 0.15}}
+	return Params{Decoy: d, ZProb: 0.5, EtaA: 1, EtaB: 1, Pulses: 1 << 22}
 }
 
 // Validate checks the values.
@@ -170,9 +175,16 @@ func thin(n int, eta float64) int {
 // and nb photons arriving, it returns the success probability and the
 // probability that the bits then disagree. It is not a physical derivation;
 // the security bound does not depend on it.
-func HonestModel(eff, dark, ed float64) func(na, nb int) (success, wrong float64) {
-	return func(na, nb int) (float64, float64) {
+func HonestModel(eff, dark, ed float64) func(basis, na, nb int) (success, wrong float64) {
+	return func(basis, na, nb int) (float64, float64) {
 		t := na + nb
+		// With polarization encoding in the key basis, two photons of the same
+		// sender have the same polarization, so they cannot make the two
+		// orthogonal clicks that a Bell-state announcement needs. In the test
+		// basis they can.
+		if basis == Z && t >= 2 && (na == 0 || nb == 0) {
+			return 2 * eff * dark, 0.5
+		}
 		switch {
 		case t == 0:
 			return 2 * dark * dark, 0.5
@@ -191,7 +203,7 @@ func HonestModel(eff, dark, ed float64) func(na, nb int) (success, wrong float64
 func HonestCharlie(eff, dark, ed float64) Charlie {
 	model := HonestModel(eff, dark, ed)
 	return func(na, nb, basis int) (bool, bool) {
-		s, e := model(na, nb)
+		s, e := model(basis, na, nb)
 		if !qkd.Bernoulli(s) {
 			return false, false
 		}
@@ -203,7 +215,7 @@ func HonestCharlie(eff, dark, ed float64) Charlie {
 // on average with the given model (no random fluctuation, counts rounded). It
 // makes it possible to study very long runs (10^10 pulses and more) that are
 // too slow to simulate pulse by pulse.
-func Expected(p Params, model func(na, nb int) (success, wrong float64)) (Counts, error) {
+func Expected(p Params, model func(basis, na, nb int) (success, wrong float64)) (Counts, error) {
 	if err := p.Validate(); err != nil {
 		return Counts{}, err
 	}
@@ -224,7 +236,7 @@ func Expected(p Params, model func(na, nb int) (success, wrong float64)) (Counts
 	c.Sent[X] = int(math.Round(float64(p.Pulses) * (1 - p.ZProb) * (1 - p.ZProb)))
 	for a := 0; a < 3; a++ {
 		for b := 0; b < 3; b++ {
-			var ys, ye float64 // success and wrong-success probability for this pair
+			var ys, ye [2]float64 // success and wrong-success probability for this pair, per basis
 			for n := 0; n <= maxPhotons; n++ {
 				pn := pois(p.Decoy.Mu[a], n)
 				for m := 0; m <= maxPhotons; m++ {
@@ -236,17 +248,19 @@ func Expected(p Params, model func(na, nb int) (success, wrong float64)) (Counts
 						bk := binom(n, k, p.EtaA)
 						for l := 0; l <= m; l++ {
 							w := pn * pm * bk * binom(m, l, p.EtaB)
-							s, e := model(k, l)
-							ys += w * s
-							ye += w * s * e
+							for basis := 0; basis < 2; basis++ {
+								s, e := model(basis, k, l)
+								ys[basis] += w * s
+								ye[basis] += w * s * e
+							}
 						}
 					}
 				}
 			}
 			pab := probs[a] * probs[b]
 			for basis := 0; basis < 2; basis++ {
-				c.N[basis][a][b] = int(math.Round(float64(c.Sent[basis]) * pab * ys))
-				c.Err[basis][a][b] = int(math.Round(float64(c.Sent[basis]) * pab * ye))
+				c.N[basis][a][b] = int(math.Round(float64(c.Sent[basis]) * pab * ys[basis]))
+				c.Err[basis][a][b] = int(math.Round(float64(c.Sent[basis]) * pab * ye[basis]))
 			}
 		}
 	}

@@ -159,7 +159,7 @@ examples in `pkg/qkd/example_test.go` and the package documentation
 
 ## MDI-QKD (experimental)
 
-`pkg/mdi` is a model of measurement-device-independent QKD, where an untrusted relay does the measurement. It has a simulation and a key-length estimate that I derived myself. It has no network protocol and makes no real key. The estimate is safe (never too optimistic in the tests, and cheating relays get no key), but it is too loose to certify a key yet. Treat it as research code.
+`pkg/mdi` is a model of measurement-device-independent QKD, where an untrusted relay does the measurement. It has a simulation and a key-length estimate that I derived myself. It has no network protocol and makes no real key. The estimate is safe in the tests (never too optimistic, and noisy or cheating relays get no key). With the default intensities and exact expected counts it certifies a key at about 3e11 pulses or more (5.7 Mbit at 1e12 pulses, 30% transmittance per arm). The honest-relay model is a toy, the Bell states are merged into one stream, and nobody outside has reviewed the derivation. Treat it as research code.
 
 ## Project layout
 

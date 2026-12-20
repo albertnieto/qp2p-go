@@ -216,18 +216,10 @@ func estimateOne(counts [3][3]int, tot int, tail ival.I, eps ival.I, c *[3][3][n
 		o[1][1] = 1
 	}
 	L := ival.Ln(ival.Int(1).Div(eps))
-	var lo, hi [3][3]ival.I
+	lo, hi := classIntervals(counts, tail, L)
 	var lof, hif [3][3]float64
 	for a := 0; a < 3; a++ {
 		for b := 0; b < 3; b++ {
-			x := ival.Int(int64(counts[a][b]))
-			// With probability 1 − e^-L each: the mean of the count is at least
-			//   x + 2L/3 − sqrt(2Lx + 4L²/9)   (upper tail of Bernstein)
-			// and at most
-			//   x + L + sqrt(L² + 2xL)         (lower tail of Chernoff).
-			lowMean := x.Add(ival.Int(2).Mul(L).Div(ival.Int(3))).Sub(ival.Sqrt(ival.Int(2).Mul(L).Mul(x).Add(ival.Int(4).Mul(L).Mul(L).Div(ival.Int(9)))))
-			lo[a][b] = lowMean.Sub(tail).Max0()
-			hi[a][b] = x.Add(L).Add(ival.Sqrt(L.Mul(L).Add(ival.Int(2).Mul(x).Mul(L))))
 			lof[a][b], hif[a][b] = lo[a][b].LoFloat(), hi[a][b].HiFloat()
 		}
 	}
@@ -374,4 +366,28 @@ func hUpper(x ival.I) ival.I {
 	xh := ival.I{Lo: x.Hi, Hi: x.Hi}
 	one := ival.Int(1)
 	return xh.Mul(ival.Log2(xh)).Neg().Add(one.Sub(xh).Mul(ival.Log2(one.Sub(xh))).Neg())
+}
+
+// classIntervals returns, for each intensity pair, an interval that contains
+// the expected number of low-photon-number events behind the observed count,
+// with probability 1 − 2e^-L. The mean of the count is at least
+//
+//	x + 2L/3 − sqrt(2Lx + 4L²/9)   (upper tail of Bernstein)
+//
+// and at most
+//
+//	x + L + sqrt(L² + 2xL)         (lower tail of Chernoff).
+//
+// The lower end is further reduced by `tail`, the largest number of events
+// that may come from more than Cutoff photons.
+func classIntervals(counts [3][3]int, tail, L ival.I) (lo, hi [3][3]ival.I) {
+	for a := 0; a < 3; a++ {
+		for b := 0; b < 3; b++ {
+			x := ival.Int(int64(counts[a][b]))
+			lowMean := x.Add(ival.Int(2).Mul(L).Div(ival.Int(3))).Sub(ival.Sqrt(ival.Int(2).Mul(L).Mul(x).Add(ival.Int(4).Mul(L).Mul(L).Div(ival.Int(9)))))
+			lo[a][b] = lowMean.Sub(tail).Max0()
+			hi[a][b] = x.Add(L).Add(ival.Sqrt(L.Mul(L).Add(ival.Int(2).Mul(x).Mul(L))))
+		}
+	}
+	return lo, hi
 }
