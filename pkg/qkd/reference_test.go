@@ -28,6 +28,7 @@ type refCase struct {
 	MZ           [3]int   `json:"mZ"`
 	Conservative *refOut  `json:"conservative"`
 	Paper        *refOut  `json:"paper"`
+	Sharp        *refOut  `json:"sharp"`
 }
 
 type refOut struct {
@@ -97,7 +98,7 @@ func TestMatchesIndependentReference(t *testing.T) {
 			}
 			sec := SecurityParams{MaxQBER: 1, EpsSec: mustFloat(t, c.EpsSec), EpsCor: mustFloat(t, c.EpsCor)}
 			counts := decoyCounts{nX: c.NX, nZ: c.NZ, mZ: c.MZ}
-			for mode, want := range map[DecoyBound]*refOut{BoundConservative: c.Conservative, BoundPaper: c.Paper} {
+			for mode, want := range map[DecoyBound]*refOut{BoundConservative: c.Conservative, BoundPaper: c.Paper, BoundSharp: c.Sharp} {
 				r := decoyEstimate(counts, dp, sec, mode)
 				if want == nil {
 					if r.ok {

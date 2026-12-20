@@ -6,6 +6,8 @@ Added
 - Exact random sampling (Bernoulli, Poisson, intensity choice) from `crypto/rand`.
 - Fixed random sample sizes (`-key-block`, `-test-block`) and exact subset selection.
 - `qkd plan` and `qkd.Plan`: suggest pulses and block sizes for a link.
+- `-bound sharp`: tighter sampling bound (Mannalath et al.), 25–30% smaller phase error bound, about 14% more key at 10 km.
+- Cross-check with an outside implementation (KlenM/Finite-key-Decoy-state-QKD) and an exact binomial test of the new confidence bound.
 - `-bound paper`: decoy bound following Lim et al. 2014 next to the default conservative one.
 - Independent checks: Python reference (`tools/refcheck.py`) and interval-arithmetic reference tests.
 - Experimental MDI-QKD model in `pkg/mdi` and the `qkd mdi` command: a key is certified at about 3e11 pulses or more.

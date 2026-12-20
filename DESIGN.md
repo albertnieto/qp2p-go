@@ -145,7 +145,19 @@ the phase error rate of the single-photon events. The key length is
 
 `ℓ = ⌊ s_{X,0} + s_{X,1}(1 − h(φ)) − leak_EC − 6·log2(31/ε_sec) − log2(2/ε_cor) ⌋`,
 
-rounded down to whole bytes. The program **does not follow the paper to the
+rounded down to whole bytes.
+
+Failure terms. I use ε = ε_sec/31 per event, which is more than needed. Counting
+the events of these estimators one by one (key basis: `n_{μ1}⁺, n_{μ2}⁺, n_{μ2}⁻,
+n_{μ3}⁺, n_{μ3}⁻`; test basis: the same five; errors: `m_{μ2}⁺, m_{μ3}⁻`) gives 12
+one-sided Hoeffding events, plus one for the sampling step: 13. The review in
+Mannalath et al. (arXiv:2410.04095, Appendix II) also gets 13 for the same
+estimators. Using 31 makes each deviation about 3% larger than 13 would. I kept
+31 because my subsets are fixed-size and the argument for them is not the
+paper's. For MDI I count 59 events and use 128.
+
+`-bound sharp` replaces the Serfling term by the relaxed Chernoff bound of
+arXiv:2410.04095 (`sharpPhase`). The program **does not follow the paper to the
 letter** in these places. All are on the safe side, but they are my choices and
 nobody has reviewed them:
 

@@ -2,6 +2,7 @@ package qkd
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/albertnieto/qp2p-go/internal/ival"
 )
@@ -54,6 +55,13 @@ const (
 	// 6·log2(21/ε_sec) in Eq. (1). γ is undefined when no bit error was seen
 	// among the single-photon events, then no key is made.
 	BoundPaper DecoyBound = "paper"
+	// BoundSharp is like BoundConservative (ε_sec/31 per event) but uses the
+	// relaxed additive Chernoff bound of Mannalath, Zapatero and Curty
+	// (arXiv:2410.04095, Propositions 1–3) instead of Serfling's inequality
+	// for the phase error rate. It is tighter for small samples and is also
+	// valid at zero errors. When a condition of the proposition does not hold
+	// (error rate near 1/2, or the slope condition), it uses Serfling.
+	BoundSharp DecoyBound = "sharp"
 )
 
 func (b DecoyBound) terms() int {
@@ -65,8 +73,8 @@ func (b DecoyBound) terms() int {
 
 // Validate checks the value.
 func (b DecoyBound) Validate() error {
-	if b != BoundConservative && b != BoundPaper {
-		return fmt.Errorf("unknown bound %q (use conservative or paper)", b)
+	if b != BoundConservative && b != BoundPaper && b != BoundSharp {
+		return fmt.Errorf("unknown bound %q (use conservative, sharp or paper)", b)
 	}
 	return nil
 }
@@ -196,6 +204,13 @@ func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams, mode DecoyB
 		r.ok = true
 		return r
 	}
+	if mode == BoundSharp {
+		if phi, ok := sharpPhase(b.Hi, cI, dI, r.logE); ok {
+			r.phi = phi
+			r.ok = true
+			return r
+		}
+	}
 	// Serfling bound for sampling without replacement: the test-basis
 	// single-photon events (c of them) are a random sample of all c + d
 	// single-photon events. With probability ≥ 1 − ε,
@@ -234,4 +249,36 @@ func (r decoyResult) keyLength(leakEC int, epsCor float64) int {
 	pen2 := ival.Log2(ival.Int(2).Div(ival.Float(epsCor)))
 	v := s0.Add(s1.Mul(ival.Int(1).Sub(h))).Sub(ival.Int(int64(leakEC))).Sub(pen1).Sub(pen2)
 	return wholeBytes(v.FloorLo())
+}
+
+// sharpPhase is the threshold function of Proposition 2 and 3 of Mannalath,
+// Zapatero and Curty (arXiv:2410.04095) with the relaxed Chernoff bound Γ⁺:
+// the test sample has n = c single-photon events with error rate at most p,
+// the population has N = c + d, and with probability at least 1 − ε the phase
+// error rate of the key events is at most
+//
+//	q = (N·Γ⁺(p) − n·p) / (N − n),
+//	Γ⁺(p) = (3κ + (1−2κ)p + 3·sqrt(κ(κ + p − p²))) / (1 + 4κ),  κ = 2·ln(1/ε)/(9n).
+//
+// Γ⁺ needs p ≤ (1−2κ)/(1+κ), and the proposition needs the slope Γ⁺'(p) to be
+// at least n/N. If either fails, ok is false (the caller then uses Serfling).
+func sharpPhase(pHi *big.Float, c, d, logE ival.I) (ival.I, bool) {
+	p := ival.I{Lo: pHi, Hi: pHi}
+	one := ival.Int(1)
+	kappa := ival.Int(2).Mul(logE).Div(ival.Int(9).Mul(c))
+	limit := one.Sub(ival.Int(2).Mul(kappa)).Div(one.Add(kappa))
+	if limit.Sub(p).Lo.Sign() < 0 {
+		return ival.I{}, false
+	}
+	root := ival.Sqrt(kappa.Mul(kappa.Add(p).Sub(p.Mul(p))))
+	den := one.Add(ival.Int(4).Mul(kappa))
+	one2k := one.Sub(ival.Int(2).Mul(kappa))
+	gamma := ival.Int(3).Mul(kappa).Add(one2k.Mul(p)).Add(ival.Int(3).Mul(root)).Div(den)
+	slope := one2k.Add(ival.Int(3).Mul(kappa).Mul(one.Sub(ival.Int(2).Mul(p))).Div(ival.Int(2).Mul(root))).Div(den)
+	total := c.Add(d)
+	if slope.Sub(c.Div(total)).Lo.Sign() < 0 {
+		return ival.I{}, false
+	}
+	q := total.Mul(gamma).Sub(c.Mul(p)).Div(d)
+	return q, true
 }

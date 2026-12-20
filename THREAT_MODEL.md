@@ -38,6 +38,20 @@ access to the laboratories of Alice and Bob.
 * `-bound conservative` (default) uses ε_sec/31 and a Serfling bound for the
   phase error rate, which is valid at zero errors too. It gives a slightly
   shorter key. It is my own variant and has had no outside review.
+* `-bound sharp` is `conservative` with the relaxed Chernoff bound of
+  Mannalath, Zapatero and Curty (arXiv:2410.04095, Propositions 1–3) in place of
+  Serfling. It gives a 25–30% smaller phase error bound for the block sizes used
+  here. The formula Γ⁺ is checked in `TestSharpConfidenceBoundHolds` against the
+  exact binomial distribution for many (n, ε, p), but I did not re-derive the
+  paper's proof. If a condition of the proposition fails, the code uses Serfling.
+* `-bound paper` is **not a true bound**. The Fung–Ma–Chau γ goes through a
+  Taylor approximation (Tupkary et al., arXiv:2502.10340, §6.1.1). It is kept to
+  compare with the published numbers; use `conservative` or `sharp` for keys.
+* Cross-check: `TestPaperBoundAgreesWithOutsideImplementation` compares the
+  `paper` mode with the Python package KlenM/Finite-key-Decoy-state-QKD on its
+  README example (single-photon counts, error bound and phase error agree to
+  0.1%; the final key length 41368 bits is matched within the error correction
+  difference).
 * The sample sizes n_X and n_Z are fixed in advance (`-key-block`,
   `-test-block`). Alice chooses a uniformly random subset of exactly these sizes
   with `crypto/rand` after sifting and sends it, so no size depends on the data.
@@ -62,6 +76,26 @@ access to the laboratories of Alice and Bob.
   lookups. Nothing else in the program is claimed to be constant-time, and no
   timing was measured.
 
+## Known gaps of this proof family (from the review arXiv:2502.10340)
+
+Tupkary et al. list problems in proofs that follow Lim et al. (2014), which is
+the approach used here. How each applies to this code:
+
+| Gap in the literature | This code |
+| --- | --- |
+| Detection probability must not depend on Bob's basis (the "basis-independent loss" assumption). Removed only by Tupkary et al. 2025. | **Still assumed (A4).** Only a statistical monitor, not a proof. |
+| The proof does not condition on the right events (accept, key length). | **Not addressed.** I made no such argument. |
+| Iterative sifting and announcements break the sampling estimate. | Not used here: sizes are fixed and the subset is chosen after sifting. |
+| The Fung–Ma–Chau γ is a Taylor approximation, not a bound. | Only in `paper` mode. `conservative` and `sharp` do not use it. |
+| The error correction cost is taken from the number of bits actually leaked. The proof needs a bound fixed by the announcements. | **Same flaw here.** `keyLength(leak)` uses the real Cascade leak. A fix needs a worst-case leak bound for the Cascade layout (passes × blocks plus errors × log2(block)) and an abort when it is exceeded. Cascade's overhead varies from 1.1× to 2× the theoretical minimum (measured at 0.2%–1% error), so a flat factor would cost a lot of key. Open. |
+| Source must be perfect (intensity, phase). | Assumed (A3). |
+| Random variables, fixed parameters and observed values are mixed up in the Hoeffding steps. | The same here: I use realized counts of the chosen subset (see above). |
+
+For MDI-QKD (`pkg/mdi`) the sampling steps are not the weak part: at 1e12
+pulses the sampling term adds 0.0008 to a phase error bound of 0.068. The loss
+comes from bounding the single-photon error count from a few decoy classes
+(bound 6.8% against a true 1.5%), so sharper sampling bounds do not help there.
+
 ## What is still open
 
 1. No independent audit of the code, the 31-term accounting, the Serfling
@@ -71,4 +105,5 @@ access to the laboratories of Alice and Bob.
 4. The simulation runs over TCP: an attacker on that connection reads the
    "photons".
 5. Trusted relays know the key in network mode.
-6. `pkg/mdi` is experimental: own derivation, Bell states merged, error correction only modeled, no protocol, no review.
+6. The error correction cost uses the actual leak (see the table above).
+7. `pkg/mdi` is experimental: own derivation, Bell states merged, error correction only modeled, no protocol, no review.

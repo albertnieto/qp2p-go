@@ -92,7 +92,7 @@ Run `go run ./cmd/qkd <command> -h` for all flags. The main ones:
 | `-noise P` | connect, demo | chance the fiber flips a photon |
 | `-efficiency`, `-dark` | listen, demo | detector efficiency and dark counts |
 | `-basis-mismatch P` | listen, demo | make the detector favor one basis (the monitor should catch it) |
-| `-bound conservative\|paper`, `-key-block`, `-test-block` | connect, listen, demo | decoy key length bound and the fixed sample sizes n_X, n_Z |
+| `-bound conservative\|sharp\|paper`, `-key-block`, `-test-block` | connect, listen, demo | decoy key length bound and the fixed sample sizes n_X, n_Z |
 | `-max-qber`, `-eps-sec`, `-eps-cor` | listen, connect | security parameters (defaults 5% single / 11% decoy, 1e-10, 1e-15) |
 | `-cipher aes\|otp` | listen, connect, demo | message encryption |
 | `-attack`, `-fraction`, `-tamper` | eve, demo | spy behavior |

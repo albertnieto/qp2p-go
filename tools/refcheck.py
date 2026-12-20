@@ -7,6 +7,7 @@ from the Go program:
   * Tomamichel et al. 2012, Eq. (2)             (single-photon source)
   * Lim et al. 2014, Eqs. (1)-(5)               (decoy states, "paper" mode)
   * the Serfling variant used by default        (decoy, "conservative" mode)
+  * Mannalath et al. 2024, Props. 1-3           (decoy, "sharp" mode)
 
 and writes random test cases with the results to
 pkg/qkd/testdata/reference.json. `go test ./pkg/qkd -run Reference`
@@ -74,8 +75,20 @@ def decoy(c, mu, p, leak, eps_sec, eps_cor, mode):
         g2 = (cc + dd) * x / (cc * dd * LN2) * log2((cc + dd) / (cc * dd * x) / (eps * eps))
         phi = b + g2.sqrt()
     else:
-        mu2 = ((cc + dd) / (cc * dd) * (cc + 1) / cc * loge / 2).sqrt()
-        phi = b + mu2
+        phi = None
+        if mode == "sharp":
+            # Mannalath, Zapatero, Curty, arXiv:2410.04095, Propositions 1-3.
+            kap = 2 * loge / (9 * cc)
+            if b <= (1 - 2 * kap) / (1 + kap):
+                root = (kap * (kap + b - b * b)).sqrt()
+                den = 1 + 4 * kap
+                gam = (3 * kap + (1 - 2 * kap) * b + 3 * root) / den
+                slope = ((1 - 2 * kap) + 3 * kap * (1 - 2 * b) / (2 * root)) / den
+                if slope >= cc / (cc + dd):
+                    phi = ((cc + dd) * gam - cc * b) / dd
+        if phi is None:
+            mu2 = ((cc + dd) / (cc * dd) * (cc + 1) / cc * loge / 2).sqrt()
+            phi = b + mu2
     l = (s0x + s1x * (1 - h(phi)) - leak
          - 6 * log2(terms / eps_sec) - log2(2 / eps_cor))
     return {"s0X": str(s0x), "s1X": str(s1x), "phi": str(phi), "key": whole_bytes(floor(l))}
@@ -105,7 +118,7 @@ def main():
         case = {"kind": "decoy", "mu": [str(m) for m in mu], "p": [str(x) for x in p],
                 "nX": nX, "nZ": nZ, "mZ": mZ, "leak": leak,
                 "epsSec": "1e-10", "epsCor": "1e-15"}
-        for mode in ("conservative", "paper"):
+        for mode in ("conservative", "paper", "sharp"):
             case[mode] = decoy({"nX": nX, "nZ": nZ, "mZ": mZ}, mu, p, leak, D("1e-10"), D("1e-15"), mode)
         cases.append(case)
     json.dump(cases, open("pkg/qkd/testdata/reference.json", "w"), indent=1)
