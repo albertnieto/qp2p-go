@@ -157,6 +157,10 @@ with `Key()`, `Stats`, and encrypted `Send` / `Receive`. See the runnable
 examples in `pkg/qkd/example_test.go` and the package documentation
 (`go doc ./pkg/qkd`). `qkd.Plan` suggests settings for a decoy-state link.
 
+## MDI-QKD (experimental)
+
+`pkg/mdi` is a model of measurement-device-independent QKD, where an untrusted relay does the measurement. It has a simulation and a key-length estimate that I derived myself. It has no network protocol and makes no real key. The estimate is safe (never too optimistic in the tests, and cheating relays get no key), but it is too loose to certify a key yet. Treat it as research code.
+
 ## Project layout
 
 ```

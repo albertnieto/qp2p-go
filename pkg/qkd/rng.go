@@ -238,3 +238,18 @@ func poisson(mu float64) uint16 {
 	}
 	return uint16(poissonSampler(mu).sample())
 }
+
+// Bernoulli returns true with probability exactly p (for the float64 value p).
+// It is exported for the simulations in other packages.
+func Bernoulli(p float64) bool { return bernoulli(p) }
+
+// Poisson returns a Poisson(mu) random number, sampled as described at the top
+// of this file.
+func Poisson(mu float64) int { return int(poisson(mu)) }
+
+// SampleIntensity draws an intensity index with the exact probabilities
+// P[0], P[1] and 1 − P[0] − P[1].
+func (d DecoyParams) SampleIntensity() int { return d.sampleIntensity() }
+
+// Probs returns the three intensity probabilities.
+func (d DecoyParams) Probs() [3]float64 { return d.probs() }
