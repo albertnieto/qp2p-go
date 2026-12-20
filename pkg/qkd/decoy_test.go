@@ -192,7 +192,7 @@ func TestDetectorMismatchDetected(t *testing.T) {
 }
 
 func TestDetectorSymmetricStatistic(t *testing.T) {
-	n := 100000
+	n := 400000 // a 5% bias is about 16 standard deviations here; 100000 gave only about 8 against the threshold 7
 	det := make([]uint8, n)
 	b := make([]uint8, n)
 	for i := range det {

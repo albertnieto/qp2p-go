@@ -159,7 +159,7 @@ examples in `pkg/qkd/example_test.go` and the package documentation
 
 ## MDI-QKD (experimental)
 
-`pkg/mdi` is a model of measurement-device-independent QKD, where an untrusted relay does the measurement. It has a simulation and a key-length estimate that I derived myself. It has no network protocol and makes no real key. The estimate is safe in the tests (never too optimistic, and noisy or cheating relays get no key). With the default intensities and exact expected counts it certifies a key at about 3e11 pulses or more (5.7 Mbit at 1e12 pulses, 30% transmittance per arm). The honest-relay model is a toy, the Bell states are merged into one stream, and nobody outside has reviewed the derivation. Treat it as research code.
+`go run ./cmd/qkd mdi -pulses 1e12` prints the expected result. `pkg/mdi` is a model of measurement-device-independent QKD, where an untrusted relay does the measurement. It has a simulation and a key-length estimate that I derived myself. It has no network protocol and makes no real key. The estimate is safe in the tests (never too optimistic, and noisy or cheating relays get no key). With the default intensities and exact expected counts it certifies a key at about 3e11 pulses or more (5.7 Mbit at 1e12 pulses, 30% transmittance per arm). The honest-relay model is a toy, the Bell states are merged into one stream, and nobody outside has reviewed the derivation. Treat it as research code.
 
 ## Project layout
 
@@ -167,6 +167,7 @@ examples in `pkg/qkd/example_test.go` and the package documentation
 cmd/qkd/            command-line program
 pkg/qkd/            protocol (photons, sessions, Cascade, finite-key bound, Eve, planner)
 pkg/psk/            pre-shared key pool
+pkg/mdi/            experimental MDI-QKD model and key estimate
 pkg/logger/         loggers
 internal/uhash/     Toeplitz hashing and polynomial (Wegman–Carter) tags
 internal/otp/       one-time-pad messaging

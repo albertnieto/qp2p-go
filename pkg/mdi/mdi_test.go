@@ -11,6 +11,7 @@ func smallParams(n int, eta float64) Params {
 // The bounds must never be on the wrong side of the true value. This is the
 // property that matters; whether a key comes out is a separate question.
 func TestSampledBoundsAreSound(t *testing.T) {
+	t.Parallel()
 	p := smallParams(6_000_000, 1)
 	ch := HonestCharlie(0.8, 1e-6, 0.015)
 	for run := 0; run < 3; run++ {
@@ -35,6 +36,7 @@ func TestSampledBoundsAreSound(t *testing.T) {
 
 // A dishonest Charlie must never get a key out of the estimate.
 func TestCheatingCharliesGetNoKey(t *testing.T) {
+	t.Parallel()
 	p := smallParams(6_000_000, 1)
 	for name, ch := range map[string]Charlie{
 		"always-succeed": AlwaysSucceedCharlie,

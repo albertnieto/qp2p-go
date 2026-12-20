@@ -347,6 +347,31 @@ floating-point math (interval arithmetic), single-photon-only source (decoy
 states and PNS attack), Cascade tuning (correctness no longer depends on it),
 and part of the timing issue (tag arithmetic).
 
+## 9b. MDI-QKD model (`pkg/mdi`, experimental)
+
+Two senders send weak decoy pulses to an untrusted relay that announces Bell
+measurement successes. The estimate (`bound.go`) is my own derivation:
+
+* For each basis, the unknown successes `S(n,m)` by photon numbers (up to
+  6 per sender) are tied to the nine observed intensity-pair counts. The
+  smallest possible single-photon count is found by linear programming (exact
+  rational simplex, `simplex.go`). The result is then re-checked in interval
+  arithmetic by weak duality (`dualBound`), so a wrong solver cannot produce a
+  wrong bound.
+* The class counts get Bernstein/Chernoff intervals (ε = ε_sec/128), events
+  with more than 6 photons get a separate bound, and the key sample and phase
+  error use Serfling bounds.
+* Intensities matter a lot: (0.5, 0.1, 0) gives a 25% phase error bound at
+  1e12 pulses, (0.15, 0.05, 0.005) gives 6.8%.
+* Result: a key at about 3e11 pulses or more for an honest relay at 30%
+  transmittance per arm. Noisy, multi-photon and test-basis-biased relays get
+  none (`expected_test.go`).
+
+Limits: the Bell states are merged into one stream (not proven), error
+correction is only modeled, there is no network protocol and no real key, the
+honest relay is a toy model, and nobody has reviewed it. `qkd mdi` prints the
+result for expected counts.
+
 ## 10. References
 
 1. C. H. Bennett, G. Brassard, *Quantum cryptography: public key distribution and

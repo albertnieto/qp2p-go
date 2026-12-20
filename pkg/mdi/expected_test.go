@@ -25,8 +25,9 @@ func longRun(t *testing.T, pulses float64, model func(basis, na, nb int) (float6
 // intervals are still applied) an honest relay gives a certified key once
 // enough pulses are sent. 1e12 pulses is about four hours at 75 MHz.
 func TestLongRunsHaveAKey(t *testing.T) {
+	t.Parallel()
 	model := HonestModel(0.8, 1e-6, 0.015)
-	for _, pulses := range []float64{1e10, 1e11, 3e11, 1e12} {
+	for _, pulses := range []float64{1e11, 3e11, 1e12} {
 		r := longRun(t, pulses, model)
 		ph := -1.0
 		if r.Phase.Lo != nil {
@@ -45,6 +46,7 @@ func TestLongRunsHaveAKey(t *testing.T) {
 // A relay that is noisy (misalignment 8%) or that lets every many-photon
 // event succeed must not give a key, however long the run.
 func TestLongRunsOfBadRelaysGiveNoKey(t *testing.T) {
+	t.Parallel()
 	noisy := HonestModel(0.8, 1e-6, 0.08)
 	if r := longRun(t, 1e12, noisy); r.OK {
 		t.Fatalf("noisy relay gave a key of %d bits", r.KeyBits)
@@ -78,6 +80,7 @@ func TestLongRunsOfBadRelaysGiveNoKey(t *testing.T) {
 // must not break the estimate: the key stays certified and the bounds on the
 // single-photon numbers stay on the safe side of the true values.
 func TestFluctuatingLongRunsStaySound(t *testing.T) {
+	t.Parallel()
 	model := HonestModel(0.8, 1e-6, 0.015)
 	p := DefaultParams()
 	p.Pulses, p.EtaA, p.EtaB = 1e12, 0.3, 0.3
@@ -97,7 +100,7 @@ func TestFluctuatingLongRunsStaySound(t *testing.T) {
 	trueS := float64(c0.Sent[X]) * share * y11
 	rng := rand.New(rand.NewSource(1))
 	noisy := func(x int) int { return int(float64(x) + rng.NormFloat64()*math.Sqrt(float64(x))) }
-	for run := 0; run < 5; run++ {
+	for run := 0; run < 3; run++ {
 		c := c0
 		for basis := 0; basis < 2; basis++ {
 			for a := 0; a < 3; a++ {

@@ -126,3 +126,20 @@ func TestDecoyDemoWithMuFlag(t *testing.T) {
 		t.Fatalf("%q, %v", out, err)
 	}
 }
+
+func TestMDICommand(t *testing.T) {
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"mdi", "-pulses", "1e12"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "certified secret key") {
+		t.Fatalf("no key reported:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run(context.Background(), []string{"mdi", "-pulses", "1e9"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "no key") {
+		t.Fatalf("expected no key:\n%s", out.String())
+	}
+}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/albertnieto/qp2p-go/internal/network"
 	"github.com/albertnieto/qp2p-go/pkg/logger"
+	"github.com/albertnieto/qp2p-go/pkg/mdi"
 	"github.com/albertnieto/qp2p-go/pkg/psk"
 	"github.com/albertnieto/qp2p-go/pkg/qkd"
 )
@@ -35,6 +36,7 @@ Usage:
   qkd demo    [flags]   run Alice, Bob and optionally Eve in one process
   qkd network [flags]   run a demo network with trusted relays
   qkd plan    [flags]   suggest pulse count and block sizes for a link (decoy source)
+  qkd mdi     [flags]   EXPERIMENTAL: expected key of a measurement-device-independent link
 
 Run "qkd <command> -h" for the flags of a command.
 
@@ -78,6 +80,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		return runNetwork(rest, stdout)
 	case "plan":
 		return runPlan(rest, stdout)
+	case "mdi":
+		return runMDI(rest, stdout)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -493,6 +497,49 @@ func runPlan(args []string, stdout io.Writer) error {
 		r.Photons, r.TestBasisProb, r.KeyBlock, r.TestBlock, r.Decoy.Mu[0], r.Decoy.Mu[1], r.Decoy.Mu[2])
 	fmt.Fprintf(stdout, "  listen:       -source decoy -test-prob %g -max-photons %d\n", r.TestBasisProb, r.Photons)
 	fmt.Fprintf(stdout, "  expected secret key: about %d bits, phase error bound %.1f%%\n", r.ExpectedSecretBits, 100*r.ExpectedPhaseBound)
+	return nil
+}
+
+// runMDI prints what the experimental MDI-QKD estimate gives for the expected
+// counts of a long run with a toy model of an honest relay.
+func runMDI(args []string, stdout io.Writer) error {
+	fs := newFlagSet("mdi", stdout)
+	p := mdi.DefaultParams()
+	pulses := fs.Float64("pulses", 1e12, "number of pulse pairs sent")
+	fs.Float64Var(&p.EtaA, "eta", 0.3, "transmittance from each sender to the relay (0-1)")
+	fs.Float64Var(&p.ZProb, "z-prob", p.ZProb, "chance that a sender uses the key basis")
+	eff := fs.Float64("efficiency", 0.8, "relay detector efficiency (0-1)")
+	dark := fs.Float64("dark", 1e-6, "dark count probability per detector")
+	ed := fs.Float64("misalign", 0.015, "error rate of single-photon pairs from misalignment")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	p.EtaB = p.EtaA
+	if !(*pulses >= 1 && *pulses <= 1e15) {
+		return fmt.Errorf("pulses must be between 1 and 1e15")
+	}
+	p.Pulses = int(*pulses)
+	c, err := mdi.Expected(p, mdi.HonestModel(*eff, *dark, *ed))
+	if err != nil {
+		return err
+	}
+	if c.N[mdi.Z][0][0] < 2 {
+		return fmt.Errorf("almost no successes: raise pulses or eta")
+	}
+	r, err := mdi.Estimate(c, p, mdi.DefaultSecurity(), c.N[mdi.Z][0][0]/2)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "EXPERIMENTAL: expected counts, toy relay model, own derivation, no outside review.")
+	fmt.Fprintf(stdout, "  intensities %v, probabilities %v\n", p.Decoy.Mu, p.Decoy.Probs())
+	if r.Phase.Lo != nil {
+		fmt.Fprintf(stdout, "  phase error bound (<=):  %.2f%%\n", 100*r.Phase.HiFloat())
+	}
+	if !r.OK {
+		fmt.Fprintf(stdout, "  no key: %s\n", r.Why)
+		return nil
+	}
+	fmt.Fprintf(stdout, "  certified secret key:    %d bits\n", r.KeyBits)
 	return nil
 }
 

@@ -1,0 +1,19 @@
+# Changelog
+
+## v0.2.0
+
+Added
+- Exact random sampling (Bernoulli, Poisson, intensity choice) from `crypto/rand`.
+- Fixed random sample sizes (`-key-block`, `-test-block`) and exact subset selection.
+- `qkd plan` and `qkd.Plan`: suggest pulses and block sizes for a link.
+- `-bound paper`: decoy bound following Lim et al. 2014 next to the default conservative one.
+- Independent checks: Python reference (`tools/refcheck.py`) and interval-arithmetic reference tests.
+- Experimental MDI-QKD model in `pkg/mdi` and the `qkd mdi` command: a key is certified at about 3e11 pulses or more.
+- Package documentation and runnable examples.
+
+Changed
+- Packages moved from `internal/` to `pkg/` (`pkg/qkd`, `pkg/psk`), so other programs can import them.
+- Protocol version 4; the pulse limit is 32M and quantum-channel messages scale with it.
+- Larger default blocks (200000 key bits, 40000 test bits).
+
+Known limits: see DESIGN.md section 9 and THREAT_MODEL.md. The code has had no outside review.

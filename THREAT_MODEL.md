@@ -71,3 +71,4 @@ access to the laboratories of Alice and Bob.
 4. The simulation runs over TCP: an attacker on that connection reads the
    "photons".
 5. Trusted relays know the key in network mode.
+6. `pkg/mdi` is experimental: own derivation, Bell states merged, error correction only modeled, no protocol, no review.
