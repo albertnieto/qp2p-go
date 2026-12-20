@@ -191,6 +191,15 @@ With the defaults (4M pulses, 30% test basis, no eavesdropper, 0.2 dB/km, 1%
 noise) a 10 km link gives about 90k secret bits and 25 km about 35k. Short
 blocks give no key: the bound needs many events per intensity.
 
+**Independent check.** `tools/refcheck.py` re-implements Tomamichel Eq. (2) and
+the decoy bound (both modes) in 100-digit decimal arithmetic with no code from
+the Go program, and writes `internal/qkd/testdata/reference.json` (40 single and
+80 decoy random cases). `TestMatchesIndependentReference` checks that the Go
+program refuses and accepts the same cases, matches the numbers to 1e-9, gets
+the same single-photon key lengths exactly, and never a longer decoy key (at
+most one byte shorter). Both programs are my reading of the same paper, so this
+finds coding mistakes, not a misreading of the paper.
+
 ## 3c. Interval arithmetic and constant-time tags
 
 * `internal/ival` implements intervals of 256-bit `big.Float` with outward
