@@ -109,3 +109,20 @@ func TestListenConnectChat(t *testing.T) {
 		t.Fatalf("no chat started:\nalice:\n%s\nbob:\n%s", aliceOut, r.out)
 	}
 }
+
+func TestPlanCommand(t *testing.T) {
+	out, err := runCmd(t, "", "plan", "-km", "5", "-efficiency", "0.5", "-max-pulses", "8388608")
+	if err != nil || !strings.Contains(out, "-source decoy -photons") || !strings.Contains(out, "expected secret key") {
+		t.Fatalf("plan output %q, %v", out, err)
+	}
+	if _, err := runCmd(t, "", "plan", "-km", "500"); err == nil {
+		t.Fatal("expected no plan for 500 km")
+	}
+}
+
+func TestDecoyDemoWithMuFlag(t *testing.T) {
+	out, err := runCmd(t, "", "demo", "-q", "-source", "decoy", "-km", "5", "-noise", "0.01", "-mu", "0.5,0.1,0")
+	if err != nil || !strings.Contains(out, "same key: true") {
+		t.Fatalf("%q, %v", out, err)
+	}
+}

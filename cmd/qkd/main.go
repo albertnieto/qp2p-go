@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ Usage:
   qkd eve     [flags]   run an eavesdropper between the two peers
   qkd demo    [flags]   run Alice, Bob and optionally Eve in one process
   qkd network [flags]   run a demo network with trusted relays
+  qkd plan    [flags]   suggest pulse count and block sizes for a link (decoy source)
 
 Run "qkd <command> -h" for the flags of a command.
 
@@ -74,6 +76,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		return runDemo(rest, stdout)
 	case "network":
 		return runNetwork(rest, stdout)
+	case "plan":
+		return runPlan(rest, stdout)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -142,6 +146,8 @@ func addFiber(fs *flag.FlagSet, cfg *qkd.Config) {
 	fs.StringVar(bound, "bound", "conservative", "decoy key length bound: conservative or paper (Lim et al. exactly)")
 	fs.IntVar(&cfg.KeyBlock, "key-block", 0, "number of key-basis detections analysed (n_X; default 200000 for decoy, 0 = all for single)")
 	fs.IntVar(&cfg.TestBlock, "test-block", 0, "number of test-basis detections analysed (n_Z; default 40000 for decoy, 0 = all for single)")
+	fs.Var(&muFlag{&cfg.Decoy}, "mu", "decoy intensities μ1,μ2,μ3 (default 0.5,0.1,0)")
+	fs.IntVar(&cfg.MaxPhotons, "max-photons", 0, "most pulses accepted in one session (default 33554432)")
 	src := (*string)(&cfg.Source)
 	fs.StringVar(src, "source", "single", "light source: single (ideal single photons) or decoy (weak laser with decoy states)")
 	fs.Float64Var(&cfg.Channel.DistanceKm, "km", 0, "fiber length in km")
@@ -463,6 +469,33 @@ func runNetwork(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// runPlan suggests settings for a decoy-state link.
+func runPlan(args []string, stdout io.Writer) error {
+	fs := newFlagSet("plan", stdout)
+	var in qkd.PlanInput
+	fs.Float64Var(&in.Channel.DistanceKm, "km", 10, "fiber length in km")
+	fs.Float64Var(&in.Channel.AttenuationDBPerKm, "loss", 0.2, "fiber loss in dB per km")
+	fs.Float64Var(&in.Channel.Noise, "noise", 0.01, "chance (0-1) that the fiber flips a photon")
+	fs.Float64Var(&in.Detector.Efficiency, "efficiency", 1, "detector efficiency (0-1)")
+	fs.Float64Var(&in.Detector.DarkCount, "dark", 0, "dark count probability per time slot")
+	bound := (*string)(&in.Bound)
+	fs.StringVar(bound, "bound", "conservative", "conservative or paper")
+	fs.IntVar(&in.MaxPulses, "max-pulses", 0, "most pulses to consider (default 33554432)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := qkd.Plan(in)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Suggested settings for %.0f km (expected values; real runs vary):\n", in.Channel.DistanceKm)
+	fmt.Fprintf(stdout, "  connect/demo: -source decoy -photons %d -test-prob %g -key-block %d -test-block %d -mu %g,%g,%g\n",
+		r.Photons, r.TestBasisProb, r.KeyBlock, r.TestBlock, r.Decoy.Mu[0], r.Decoy.Mu[1], r.Decoy.Mu[2])
+	fmt.Fprintf(stdout, "  listen:       -source decoy -test-prob %g -max-photons %d\n", r.TestBasisProb, r.Photons)
+	fmt.Fprintf(stdout, "  expected secret key: about %d bits, phase error bound %.1f%%\n", r.ExpectedSecretBits, 100*r.ExpectedPhaseBound)
+	return nil
+}
+
 // --- output helpers ---
 
 func closeBoth(a, b net.Conn) {
@@ -579,4 +612,26 @@ func chat(ctx context.Context, s *qkd.Session, stdin io.Reader, stdout io.Writer
 			}
 		}
 	}
+}
+
+// muFlag parses -mu "0.5,0.1,0" into the decoy intensities.
+type muFlag struct{ d *qkd.DecoyParams }
+
+func (m muFlag) String() string { return "" }
+func (m muFlag) Set(v string) error {
+	parts := strings.Split(v, ",")
+	if len(parts) != 3 {
+		return errors.New("expected three comma-separated numbers")
+	}
+	for i, p := range parts {
+		f, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil {
+			return err
+		}
+		m.d.Mu[i] = f
+	}
+	if m.d.P == ([3]float64{}) {
+		m.d.P = qkd.DefaultDecoyParams().P
+	}
+	return nil
 }

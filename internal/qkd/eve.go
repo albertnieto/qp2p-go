@@ -233,9 +233,10 @@ func (e *Eve) Relay(aQ, aC, bQ, bC net.Conn) error {
 		}
 		errMu.Unlock()
 	}
-	pipe := func(from, to net.Conn, fn func([]byte) []byte) {
+	pipe := func(from, to net.Conn, limit int, fn func([]byte) []byte) {
 		defer wg.Done()
 		r := newWire(from, 0, 0)
+		r.limit = limit
 		for {
 			line, err := r.readLine()
 			if err != nil {
@@ -254,10 +255,10 @@ func (e *Eve) Relay(aQ, aC, bQ, bC net.Conn) error {
 		}
 	}
 	wg.Add(4)
-	go pipe(aQ, bQ, e.quantumHook)
-	go pipe(bQ, aQ, nil)
-	go pipe(aC, bC, e.aliceHook)
-	go pipe(bC, aC, e.bobHook)
+	go pipe(aQ, bQ, quantumLimit(DefaultMaxPhotons), e.quantumHook)
+	go pipe(bQ, aQ, 0, nil)
+	go pipe(aC, bC, 0, e.aliceHook)
+	go pipe(bC, aC, 0, e.bobHook)
 	wg.Wait()
 	return firstErr
 }

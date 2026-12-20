@@ -16,8 +16,13 @@ import (
 // refuse to talk.
 const ProtocolVersion = 4
 
-// MaxMessageSize is the largest message (one JSON line) accepted from a peer.
+// MaxMessageSize is the largest classical message (one JSON line) accepted
+// from a peer.
 const MaxMessageSize = 64 << 20
+
+// quantumLimit is the largest message accepted on the quantum channel for a
+// given maximum number of pulses: 4 bytes per pulse in base64 plus slack.
+func quantumLimit(maxPulses int) int { return 6*maxPulses + 1<<20 }
 
 // Message types.
 const (
@@ -176,6 +181,7 @@ type wire struct {
 
 	tmu        sync.Mutex
 	recording  bool
+	limit      int // longest accepted line (0 = MaxMessageSize)
 	transcript bytes.Buffer
 }
 
@@ -251,8 +257,12 @@ func (w *wire) readLine() ([]byte, error) {
 	var line []byte
 	for {
 		chunk, err := w.r.ReadSlice('\n')
-		if len(line)+len(chunk) > MaxMessageSize+1 {
-			return nil, protocolErrorf("message larger than %d bytes", MaxMessageSize)
+		limit := w.limit
+		if limit == 0 {
+			limit = MaxMessageSize
+		}
+		if len(line)+len(chunk) > limit+1 {
+			return nil, protocolErrorf("message larger than %d bytes", limit)
 		}
 		line = append(line, chunk...)
 		switch {

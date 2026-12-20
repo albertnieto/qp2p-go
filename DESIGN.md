@@ -295,9 +295,11 @@ measurement-device-independent QKD) are not simulated.
 
 ## 8. Robustness
 
-* Messages are JSON lines, at most 64 MiB each; the reader never buffers more.
+* Classical messages are JSON lines, at most 64 MiB each. A quantum-channel
+  message may be 6 bytes per allowed pulse (the pulse limit is the receiver's
+  `-max-photons`). The reader never buffers more than its limit.
 * Every read and write has a timeout (default 2 minutes) until the chat starts.
-* Pulse counts are limited (default 8M) before any memory is allocated.
+* Pulse counts are limited (default 32M) before any memory is allocated.
 * Parity requests are range-checked, and the number of parities is capped.
 * A hello message carries the protocol version, authentication and cipher
   settings; mismatches abort with `ErrIncompatible` on both sides.
@@ -329,9 +331,11 @@ These are real gaps. Please open issues or pull requests.
    (§3c), but the rest (Toeplitz, Cascade, AES via the Go library) is not
    written or tested to be constant-time.
 5. **Block-size limits.** The decoy bound needs millions of pulses per session
-   (about 4M for a useful key at 10–25 km) and gives no key at long distance or
-   with small blocks. Pulse counts above 8M are refused because messages are
-   limited to 64 MiB.
+   (about 4M for a useful key at 10 km) and gives no key at long distance or
+   with small blocks. `qkd plan` estimates what a link needs. With a realistic
+   detector (10% efficiency) it finds a key at 5 km and 25 km (about 10 kbit
+   from 32M pulses), and none at 50 km within 32M pulses; real systems send
+   billions of pulses. Pulse counts are limited to 32M (default `-max-photons`).
 6. **The tolerance is fixed per session.** `Q_tol` (single) or the phase error
    tolerance (decoy) is not adapted to the channel.
 7. **No persistent identity beyond the pool.** There is no key rotation policy

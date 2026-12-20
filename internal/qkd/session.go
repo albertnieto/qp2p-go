@@ -33,7 +33,7 @@ const (
 	// decoy-state source (the paper's φ_tol).
 	DefaultMaxPhaseErr = 0.11
 	DefaultTimeout     = 2 * time.Minute
-	DefaultMaxPhotons  = 1 << 23
+	DefaultMaxPhotons  = 1 << 25
 	// MaxChatMessage is the largest chat message accepted.
 	MaxChatMessage = 1 << 20
 )
@@ -284,6 +284,7 @@ func start(role Role, quantum, classical io.ReadWriteCloser, cfg Config) (*Sessi
 	s := &Session{Role: role, Cipher: cfg.Cipher, quantum: quantum, classical: classical,
 		w: newWire(classical, role, cfg.Timeout)}
 	qw := newWire(quantum, role, cfg.Timeout)
+	qw.limit = quantumLimit(cfg.MaxPhotons)
 	var err error
 	if role == RoleAlice {
 		err = s.runAlice(qw, cfg)

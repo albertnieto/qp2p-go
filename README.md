@@ -114,6 +114,10 @@ go run ./cmd/qkd demo -source decoy -km 10 -eve -attack pns     # the spy causes
 conservative variant. `THREAT_MODEL.md` lists every assumption and which test
 covers it.
 
+Run `qkd plan -km 25 -efficiency 0.5` to get suggested `-photons`, `-test-prob`,
+`-key-block`, `-test-block` and `-mu` for a link (both peers should use the same
+`-test-prob`; the receiver needs `-max-photons` at least as large as `-photons`).
+
 Decoy mode needs millions of pulses per session (about 4 million by default)
 and gives no key at long distances. The analysis includes my own conservative
 changes to the paper's bound (see DESIGN.md §3b), and the code has not been

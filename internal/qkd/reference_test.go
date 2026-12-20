@@ -14,7 +14,9 @@ import (
 
 type refCase struct {
 	Kind         string   `json:"kind"`
-	N, K, Leak   int      `json:"n,k,leak"`
+	N            int      `json:"n"`
+	K            int      `json:"k"`
+	Leak         int      `json:"leak"`
 	QTol         string   `json:"qtol"`
 	EpsSec       string   `json:"epsSec"`
 	EpsCor       string   `json:"epsCor"`
@@ -64,8 +66,7 @@ func TestMatchesIndependentReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The struct tags above use one field for several names; decode by hand.
-	var raw []map[string]json.RawMessage
+	var raw []json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
@@ -75,12 +76,9 @@ func TestMatchesIndependentReference(t *testing.T) {
 	single, decoyN := 0, 0
 	for i, m := range raw {
 		var c refCase
-		b, _ := json.Marshal(m)
-		json.Unmarshal(b, &c)
-		get := func(k string, v any) { json.Unmarshal(m[k], v) }
-		get("n", &c.N)
-		get("k", &c.K)
-		get("leak", &c.Leak)
+		if err := json.Unmarshal(m, &c); err != nil {
+			t.Fatal(err)
+		}
 		switch c.Kind {
 		case "single":
 			sec := SecurityParams{MaxQBER: mustFloat(t, c.QTol), EpsSec: mustFloat(t, c.EpsSec), EpsCor: mustFloat(t, c.EpsCor)}
