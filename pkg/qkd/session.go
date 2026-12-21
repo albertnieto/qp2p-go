@@ -96,6 +96,10 @@ type Config struct {
 	Cipher Cipher
 	// Timeout limits how long to wait for each message (default 2 minutes).
 	Timeout time.Duration
+	// Fixed switches to fixed-length mode (see Fixed). Both peers must give
+	// the same values, sample sizes and bound. Nil: the key length follows
+	// from the observed statistics.
+	Fixed *Fixed
 	// MaxPhotons is the most photons Bob accepts in one session.
 	MaxPhotons int
 }
@@ -161,6 +165,14 @@ func (c Config) validate() error {
 	}
 	if c.KeyBlock < 0 || c.TestBlock < 0 || c.KeyBlock > c.MaxPhotons || c.TestBlock > c.MaxPhotons {
 		return fmt.Errorf("sample sizes must be between 0 and %d, got %d and %d", c.MaxPhotons, c.KeyBlock, c.TestBlock)
+	}
+	if c.Fixed != nil {
+		if err := c.Fixed.check(c.Source, c.Bound, c.KeyBlock, c.TestBlock); err != nil {
+			return err
+		}
+		if l := c.Fixed.Length(c.Source, c.KeyBlock, c.TestBlock, c.Security); l < c.minKeyBits() {
+			return fmt.Errorf("%w: these fixed-length settings give %d secret bits, need %d", ErrNotEnoughKey, l, c.minKeyBits())
+		}
 	}
 	if c.Photons < 1 || c.Photons > c.MaxPhotons {
 		return fmt.Errorf("photons must be between 1 and %d, got %d", c.MaxPhotons, c.Photons)
@@ -321,6 +333,9 @@ func helloFor(cfg Config) message {
 	m := message{Type: msgHello, Version: ProtocolVersion, Auth: !cfg.NoAuth, Cipher: string(cfg.Cipher),
 		Source: string(cfg.Source), Bound: string(cfg.Bound), KeyBlock: cfg.KeyBlock, TestBlock: cfg.TestBlock,
 		MaxQBER: cfg.Security.MaxQBER, EpsSec: cfg.Security.EpsSec, EpsCor: cfg.Security.EpsCor}
+	if cfg.Fixed != nil {
+		m.Fixed = cfg.Fixed.String()
+	}
 	if cfg.Source == SourceDecoy {
 		p := cfg.Decoy.probs()
 		m.Mu = append([]float64(nil), cfg.Decoy.Mu[:]...)
@@ -336,6 +351,16 @@ func helloFor(cfg Config) message {
 func checkHello(m message, cfg Config) error {
 	if m.Version != ProtocolVersion {
 		return fmt.Errorf("%w: protocol version %d, we use %d", ErrIncompatible, m.Version, ProtocolVersion)
+	}
+	ours := ""
+	if cfg.Fixed != nil {
+		ours = cfg.Fixed.String()
+	}
+	if m.Fixed != ours {
+		return fmt.Errorf("%w: fixed-length settings %q, we use %q", ErrIncompatible, m.Fixed, ours)
+	}
+	if cfg.Fixed != nil && (m.KeyBlock != cfg.KeyBlock || m.TestBlock != cfg.TestBlock) {
+		return fmt.Errorf("%w: fixed-length mode needs the same sample sizes on both sides", ErrIncompatible)
 	}
 	if m.Auth != !cfg.NoAuth {
 		return fmt.Errorf("%w: one peer has authentication turned off", ErrIncompatible)
@@ -695,6 +720,13 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 	}
 	s.recordTest(aliceTest, bobTest, sec)
 	b := s.estimate(cfg.Source, cfg.Bound, cfg.Decoy, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
+	budget := 0
+	if cfg.Fixed != nil {
+		budget = cfg.Fixed.LeakEC
+		b = fixedBound{b, *cfg.Fixed, cfg.Fixed.Length(cfg.Source, cfg.KeyBlock, cfg.TestBlock, sec)}
+	} else {
+		budget = ecBudget(len(keyIdx), len(testIdx), s.Stats.QBER)
+	}
 	logger.Info.Printf("[Alice] error rate on %d test bits: %.2f%% (tolerance %.2f%%)", len(testIdx), 100*s.Stats.QBER, 100*sec.MaxQBER)
 	if err := b.verdict(); err != nil {
 		return err
@@ -709,7 +741,6 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 	}
 
 	// 5. Error correction: answer Bob's parity questions.
-	budget := ecBudget(len(raw), len(testIdx), s.Stats.QBER)
 	s.Stats.LeakBudget = budget
 	leak, err := cascadeServe(cw, raw, budget)
 	s.Stats.LeakEC = leak
@@ -941,6 +972,14 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 	}
 	s.recordTest(aliceTest, bobTest, sec)
 	b := s.estimate(cfg.Source, cfg.Bound, dp, sec, keyIdx, testIdx, inten, aliceTest, bobTest)
+	budget := 0
+	if cfg.Fixed != nil {
+		// checkHello made sure that the settings and sample sizes are ours.
+		budget = cfg.Fixed.LeakEC
+		b = fixedBound{b, *cfg.Fixed, cfg.Fixed.Length(cfg.Source, kb, tb, sec)}
+	} else {
+		budget = ecBudget(len(keyIdx), len(testIdx), s.Stats.QBER)
+	}
 	logger.Info.Printf("[Bob] error rate on %d test bits: %.2f%%", len(testIdx), 100*s.Stats.QBER)
 	if _, err := cw.expect(msgDecision); err != nil {
 		return err
@@ -951,7 +990,6 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 
 	// 5. Error correction.
 	raw := pick(bits, keyIdx)
-	budget := ecBudget(len(raw), len(testIdx), s.Stats.QBER)
 	s.Stats.LeakBudget = budget
 	corrected, leak, err := cascadeCorrect(cw, raw, s.Stats.QBER, budget)
 	s.Stats.Corrected, s.Stats.LeakEC = corrected, leak
@@ -996,7 +1034,7 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		return err
 	}
 	l := m.Length
-	if bound := b.keyLength(budget); l > bound || l%8 != 0 || l < cfg.minKeyBits() {
+	if bound := b.keyLength(budget); l > bound || (cfg.Fixed != nil && l != bound) || l%8 != 0 || l < cfg.minKeyBits() {
 		return protocolErrorf("key length %d not allowed (bound %d, minimum %d)", l, bound, cfg.minKeyBits())
 	}
 	pseed, err := unpack(m.Seed, uhash.ToeplitzSeedLen(len(raw), l), "privacy amplification seed")

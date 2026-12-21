@@ -145,18 +145,39 @@ func (c *common) config() (qkd.Config, error) {
 
 func addFiber(fs *flag.FlagSet, cfg *qkd.Config) {
 	fs.IntVar(&cfg.Photons, "photons", 0, "number of pulses to send (default 131072, or 4194304 for -source decoy)")
-	fs.Float64Var(&cfg.TestBasisProb, "test-prob", 0, "chance that a pulse uses the test basis (default 0.3)")
+	addShared(fs, cfg)
+	fs.Var(&muFlag{&cfg.Decoy}, "mu", "decoy intensities μ1,μ2,μ3 (default 0.5,0.1,0)")
+	fs.Float64Var(&cfg.Channel.DistanceKm, "km", 0, "fiber length in km")
+	fs.Float64Var(&cfg.Channel.AttenuationDBPerKm, "loss", 0.2, "fiber loss in dB per km")
+	fs.Float64Var(&cfg.Channel.Noise, "noise", 0, "chance (0-1) that the fiber flips a photon")
+}
+
+// addShared adds the settings that both peers of a session have.
+func addShared(fs *flag.FlagSet, cfg *qkd.Config) {
+	fs.Float64Var(&cfg.TestBasisProb, "test-prob", 0, "chance of the test basis (default 0.3)")
 	bound := (*string)(&cfg.Bound)
 	fs.StringVar(bound, "bound", "conservative", "decoy key length bound: conservative, sharp (tighter sampling bound) or paper (Lim et al. exactly)")
 	fs.IntVar(&cfg.KeyBlock, "key-block", 0, "number of key-basis detections analysed (n_X; default 200000 for decoy, 0 = all for single)")
 	fs.IntVar(&cfg.TestBlock, "test-block", 0, "number of test-basis detections analysed (n_Z; default 40000 for decoy, 0 = all for single)")
-	fs.Var(&muFlag{&cfg.Decoy}, "mu", "decoy intensities μ1,μ2,μ3 (default 0.5,0.1,0)")
 	fs.IntVar(&cfg.MaxPhotons, "max-photons", 0, "most pulses accepted in one session (default 33554432)")
 	src := (*string)(&cfg.Source)
 	fs.StringVar(src, "source", "single", "light source: single (ideal single photons) or decoy (weak laser with decoy states)")
-	fs.Float64Var(&cfg.Channel.DistanceKm, "km", 0, "fiber length in km")
-	fs.Float64Var(&cfg.Channel.AttenuationDBPerKm, "loss", 0.2, "fiber loss in dB per km")
-	fs.Float64Var(&cfg.Channel.Noise, "noise", 0, "chance (0-1) that the fiber flips a photon")
+	fs.Var(&fixedFlag{cfg}, "fixed", "fixed-length mode: settings as printed by `qkd plan` (both peers the same)")
+}
+
+// fixedFlag parses the fixed-length settings.
+type fixedFlag struct{ cfg *qkd.Config }
+
+func (f *fixedFlag) String() string {
+	if f.cfg == nil || f.cfg.Fixed == nil {
+		return ""
+	}
+	return f.cfg.Fixed.String()
+}
+
+func (f *fixedFlag) Set(s string) (err error) {
+	f.cfg.Fixed, err = qkd.ParseFixed(s)
+	return err
 }
 
 func addDetector(fs *flag.FlagSet, cfg *qkd.Config) {
@@ -203,6 +224,7 @@ func runListen(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 	var c common
 	c.add(fs, ":9000", ":9001")
 	var cfg qkd.Config
+	addShared(fs, &cfg)
 	addDetector(fs, &cfg)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -492,11 +514,20 @@ func runPlan(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	bf := ""
+	if in.Bound != "" && in.Bound != qkd.BoundConservative {
+		bf = " -bound " + string(in.Bound)
+	}
 	fmt.Fprintf(stdout, "Suggested settings for %.0f km (expected values; real runs vary):\n", in.Channel.DistanceKm)
-	fmt.Fprintf(stdout, "  connect/demo: -source decoy -photons %d -test-prob %g -key-block %d -test-block %d -mu %g,%g,%g\n",
-		r.Photons, r.TestBasisProb, r.KeyBlock, r.TestBlock, r.Decoy.Mu[0], r.Decoy.Mu[1], r.Decoy.Mu[2])
-	fmt.Fprintf(stdout, "  listen:       -source decoy -test-prob %g -max-photons %d\n", r.TestBasisProb, r.Photons)
+	fmt.Fprintf(stdout, "  connect/demo: -source decoy -photons %d -test-prob %g -key-block %d -test-block %d -mu %g,%g,%g%s\n",
+		r.Photons, r.TestBasisProb, r.KeyBlock, r.TestBlock, r.Decoy.Mu[0], r.Decoy.Mu[1], r.Decoy.Mu[2], bf)
+	fmt.Fprintf(stdout, "  listen:       -source decoy -test-prob %g -max-photons %d -key-block %d -test-block %d%s\n",
+		r.TestBasisProb, r.Photons, r.KeyBlock, r.TestBlock, bf)
 	fmt.Fprintf(stdout, "  expected secret key: about %d bits, phase error bound %.1f%%\n", r.ExpectedSecretBits, 100*r.ExpectedPhaseBound)
+	if r.Fixed != nil {
+		fmt.Fprintf(stdout, "  fixed-length mode: add to both peers\n    -fixed %s\n  for a key of exactly %d bits, or no key if a threshold is missed\n",
+			r.Fixed, r.FixedSecretBits)
+	}
 	return nil
 }
 

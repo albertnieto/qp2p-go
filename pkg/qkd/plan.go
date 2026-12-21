@@ -30,6 +30,11 @@ type PlanResult struct {
 	ExpectedSecretBits int
 	// ExpectedPhaseBound is the phase error bound for the expected statistics.
 	ExpectedPhaseBound float64
+	// Fixed proposes settings for fixed-length mode (see Fixed), with room
+	// for normal fluctuations (most honest runs pass), and FixedSecretBits is the key length they
+	// give. Nil if there are none, or with another bound than conservative.
+	Fixed           *Fixed
+	FixedSecretBits int
 }
 
 // expectedCounts returns the expected statistics for n pulses with test-basis
@@ -147,6 +152,12 @@ func Plan(in PlanInput) (PlanResult, error) {
 							bestScore = score
 							best = PlanResult{Decoy: dp, Photons: n, TestBasisProb: q, KeyBlock: kb, TestBlock: tb,
 								ExpectedSecretBits: l, ExpectedPhaseBound: r.phi.HiFloat()}
+							if in.Bound == BoundConservative {
+								f := suggestFixed(r, c, kb, tb)
+								if fl := f.Length(SourceDecoy, kb, tb, sec); fl > 0 {
+									best.Fixed, best.FixedSecretBits = &f, fl
+								}
+							}
 						}
 					}
 				}

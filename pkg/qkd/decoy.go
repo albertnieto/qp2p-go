@@ -91,6 +91,7 @@ type decoyResult struct {
 	s0X, s1X  ival.I // lower bounds: vacuum and single-photon events (key basis)
 	s0Z, s1Z  ival.I // lower bounds (test basis)
 	v1Z       ival.I // upper bound: bit errors among single-photon events (test basis)
+	bitErr    ival.I // upper bound: bit error rate of the test single photons
 	phi       ival.I // upper bound: phase error rate of single-photon key events
 	sec       SecurityParams
 	mode      DecoyBound
@@ -181,6 +182,7 @@ func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams, mode DecoyB
 	cI := ival.I{Lo: r.s1Z.Lo, Hi: r.s1Z.Lo}
 	dI := ival.I{Lo: r.s1X.Lo, Hi: r.s1X.Lo}
 	b := r.v1Z.Div(cI) // upper bound on the bit error rate of the test single photons
+	r.bitErr = b
 	if mode == BoundPaper {
 		// Eq. (5): φ ≤ b + γ(ε, b, c, d), with
 		//   γ = sqrt( (c+d)(1−b)b / (c d ln 2) · log2( (c+d)/(c d (1−b) b) · 1/ε² ) ).
@@ -216,8 +218,7 @@ func decoyEstimate(c decoyCounts, d DecoyParams, sec SecurityParams, mode DecoyB
 	// single-photon events. With probability ≥ 1 − ε,
 	//   phase error rate (key) ≤ bit error rate (test) + μ,
 	//   μ = sqrt( (c+d)/(c·d) · (c+1)/c · ½ ln(1/ε) ).
-	mu2 := ival.Sqrt(cI.Add(dI).Div(cI.Mul(dI)).Mul(cI.Add(ival.Int(1))).Div(cI).Mul(r.logE).Div(ival.Int(2)))
-	r.phi = b.Add(mu2)
+	r.phi = serflingPhase(b, cI, dI, r.logE)
 	r.ok = true
 	return r
 }
@@ -249,6 +250,12 @@ func (r decoyResult) keyLength(leakEC int, epsCor float64) int {
 	pen2 := ival.Log2(ival.Int(2).Div(ival.Float(epsCor)))
 	v := s0.Add(s1.Mul(ival.Int(1).Sub(h))).Sub(ival.Int(int64(leakEC))).Sub(pen1).Sub(pen2)
 	return wholeBytes(v.FloorLo())
+}
+
+// serflingPhase is b + μ with the μ described above.
+func serflingPhase(b, c, d, logE ival.I) ival.I {
+	mu := ival.Sqrt(c.Add(d).Div(c.Mul(d)).Mul(c.Add(ival.Int(1))).Div(c).Mul(logE).Div(ival.Int(2)))
+	return b.Add(mu)
 }
 
 // sharpPhase is the threshold function of Proposition 2 and 3 of Mannalath,

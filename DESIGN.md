@@ -68,6 +68,25 @@ Notes on how it is applied:
 
 Default parameters: `Q_tol = 5%`, `ε_sec = 1e-10`, `ε_cor = 1e-15`.
 
+### Fixed-length mode (`fixed.go`)
+
+By default the length is computed from the observed statistics (and, for error
+correction, from the observed test error rate). That is a variable-length
+protocol, and a fixed-length proof does not cover it (Wiesemann et al., Quantum
+2026, arXiv:2405.16578). With `-fixed`, both peers agree before the session on
+the error correction limit and, for decoy states, on lower bounds for the vacuum
+and single-photon events and an upper bound on the single-photon test error
+rate. The length is computed from these numbers and the fixed sample sizes
+alone. A session that misses any of them ends without a key; it never gives a
+shorter one. Only the `conservative` bound is allowed, because its Serfling term
+only improves when the true counts are above the thresholds.
+
+The length formula is still Lim et al.'s (or Tomamichel et al.'s), evaluated at
+the thresholds, not the formula of Wiesemann et al. Some choices (intensities,
+block sizes, thresholds) come from `qkd plan`, which must run before the session
+and not on its data. In 60 simulated runs at 10 km, 59 passed the suggested
+thresholds.
+
 ### What the security claim covers
 
 There are two light sources (`-source single|decoy`).

@@ -143,3 +143,14 @@ func TestMDICommand(t *testing.T) {
 		t.Fatalf("expected no key:\n%s", out.String())
 	}
 }
+
+func TestFixedLengthDemo(t *testing.T) {
+	out, err := runCmd(t, "", "demo", "-q", "-source", "decoy", "-km", "10", "-noise", "0.01",
+		"-fixed", "leak=25484,vacuum=0,single=109044,test-single=13000,test-error=0.072")
+	if err != nil || !strings.Contains(out, "same key: true") {
+		t.Fatalf("%q, %v", out, err)
+	}
+	if _, err := runCmd(t, "", "demo", "-fixed", "leak=x"); err == nil {
+		t.Fatal("bad -fixed accepted")
+	}
+}

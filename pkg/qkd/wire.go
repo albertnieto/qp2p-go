@@ -68,6 +68,8 @@ type message struct {
 	// KeyBlock and TestBlock are the fixed sample sizes (0 = use everything).
 	KeyBlock  int `json:"key_block,omitempty"`
 	TestBlock int `json:"test_block,omitempty"`
+	// Fixed holds the fixed-length settings ("" = length from the statistics).
+	Fixed string `json:"fixed,omitempty"`
 	// KeySel and TestSel mark which sifted positions Alice put into the
 	// samples (one bit per sifted slot).
 	KeySel  []byte `json:"key_sel,omitempty"`

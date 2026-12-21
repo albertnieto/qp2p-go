@@ -88,6 +88,7 @@ the approach used here. How each applies to this code:
 | Iterative sifting and announcements break the sampling estimate. | Not used here: sizes are fixed and the subset is chosen after sifting. |
 | The Fung–Ma–Chau γ is a Taylor approximation, not a bound. | Only in `paper` mode. `conservative` and `sharp` do not use it. |
 | The error correction cost is taken from the number of bits actually leaked. The proof needs a bound fixed by the announcements. | **Fixed.** `ecBudget` (cascade.go) fixes a limit from public data (n, test bits, observed error rate) before error correction; Alice refuses to answer more parities than the limit; the key length uses the limit, not the real leak. `TestEcBudgetHolds`, `TestCascadeServeEnforcesBudget`. The limit is an empirical model (setup parities + log2(first block)+1 per error, 4 standard errors above the observed rate), not a worst case. If it is too low the session stops (no key); it cannot weaken the key. It costs about 8% of the key at 10 km. |
+| A fixed-length proof does not cover a key length chosen from the observed data (Wiesemann et al., arXiv:2405.16578). | **Default mode: not addressed** (variable length, no separate proof). `-fixed` fixes the length and thresholds before the session (DESIGN.md §1); it has had no review either. |
 | Source must be perfect (intensity, phase). | Assumed (A3). |
 | Random variables, fixed parameters and observed values are mixed up in the Hoeffding steps. | The same here: I use realized counts of the chosen subset (see above). |
 
