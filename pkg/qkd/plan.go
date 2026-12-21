@@ -137,7 +137,7 @@ func Plan(in PlanInput) (PlanResult, error) {
 							continue
 						}
 						nx := sum3(c.nX)
-						leak := int(1.2 * float64(nx) * binaryEntropy(float64(sum3(c.mZ))/math.Max(float64(sum3(c.nZ)), 1)))
+						leak := ecBudget(nx, sum3(c.nZ), float64(sum3(c.mZ))/math.Max(float64(sum3(c.nZ)), 1))
 						l := r.keyLength(leak, sec.EpsCor)
 						if l <= 0 {
 							continue

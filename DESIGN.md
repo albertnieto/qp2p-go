@@ -244,7 +244,19 @@ Cascade (Brassard–Salvail 1993), 8 passes, first block size `⌈0.73/Q⌉`, do
 each pass up to `n/4`. Bob searches all wrong blocks in parallel, so a pass takes
 about `log2(block)` round trips. Passes use a public permutation seed. In our
 tests Cascade reveals about 1.2× the Shannon limit `n·h(Q)` at 5–10% error, and
-more at 1% error. Every revealed bit is counted in `leak_EC`.
+more at 1% error (up to 2× at 0.2%).
+
+**The key length uses a limit fixed in advance, not the real leak.** Before
+error correction, both sides compute `ecBudget(n, k_test, Q)` from public data:
+the first parity of every block in every pass (known exactly from `n` and the
+starting block size), plus `log2(k0)+1` bits per error for the binary searches
+(measured cost: about `log2(k0)+0.4`), for the number of errors 4 standard errors
+above the observed rate. Alice stops answering when the total would pass the
+limit, and the key length formula subtracts the limit. This follows the
+requirement in Tupkary et al. (arXiv:2502.10340, §5.4.4) that the cost be a
+function of what was announced before, not of the realized transcript. The
+limit is empirical, not a worst case. A too-low limit stops the session
+(availability only). The price is about 8% of the key at 10 km.
 
 **Correctness does not depend on Cascade being tuned right.** If Cascade leaves
 a difference, the key check (a random Toeplitz hash, see §3) catches it with

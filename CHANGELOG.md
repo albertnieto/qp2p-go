@@ -10,6 +10,7 @@ Added
 - Cross-check with an outside implementation (KlenM/Finite-key-Decoy-state-QKD) and an exact binomial test of the new confidence bound.
 - `-bound paper`: decoy bound following Lim et al. 2014 next to the default conservative one.
 - Independent checks: Python reference (`tools/refcheck.py`) and interval-arithmetic reference tests.
+- Error correction leak limit fixed in advance (`ecBudget`): the key length no longer depends on the realized Cascade transcript; Alice enforces the limit.
 - Experimental MDI-QKD model in `pkg/mdi` and the `qkd mdi` command: a key is certified at about 3e11 pulses or more.
 - Package documentation and runnable examples.
 

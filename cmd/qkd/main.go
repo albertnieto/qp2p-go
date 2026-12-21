@@ -567,7 +567,7 @@ func printStats(w io.Writer, s *qkd.Session, showKey bool) {
 	if s.Role == qkd.RoleBob {
 		fmt.Fprintf(w, "  Bits fixed by Cascade:      %d\n", st.Corrected)
 	}
-	fmt.Fprintf(w, "  Parity bits revealed:       %d\n", st.LeakEC)
+	fmt.Fprintf(w, "  Parity bits revealed:       %d (limit fixed in advance: %d)\n", st.LeakEC, st.LeakBudget)
 	fmt.Fprintf(w, "  Key check hash bits:        %d\n", st.VerifyBits)
 	fmt.Fprintf(w, "  Secret key length (ℓ):      %d bits\n", st.SecretBits)
 	if st.Authenticated {

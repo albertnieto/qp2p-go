@@ -171,7 +171,7 @@ func TestCascadeFixesErrors(t *testing.T) {
 			_, err := cascadeServe(newWire(a, RoleAlice, time.Minute), alice, n)
 			done <- err
 		}()
-		_, leaked, err := cascadeCorrect(newWire(b, RoleBob, time.Minute), bob, qber)
+		_, leaked, err := cascadeCorrect(newWire(b, RoleBob, time.Minute), bob, qber, n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -530,4 +530,69 @@ func FuzzPeerInput(f *testing.F) {
 			ca.Close()
 		}
 	})
+}
+
+// The budget fixed before error correction must hold for honest runs over a
+// wide range of sizes and error rates, with the error rate estimated from a
+// random test sample as in the protocol. A budget that is too small would only
+// stop sessions, but the test keeps that from happening.
+func TestEcBudgetHolds(t *testing.T) {
+	for _, n := range []int{2000, 20000, 200000} {
+		for _, q := range []float64{0, 0.001, 0.003, 0.01, 0.02, 0.04, 0.08, 0.11} {
+			for trial := 0; trial < 4; trial++ {
+				kTest := max(n/5, 400)
+				// error rate observed on the test sample
+				errs := 0
+				for i := 0; i < kTest; i++ {
+					if bernoulli(q) {
+						errs++
+					}
+				}
+				est := float64(errs) / float64(kTest)
+				alice := randomBits(n)
+				bob := append([]uint8(nil), alice...)
+				for i := range bob {
+					if bernoulli(q) {
+						bob[i] ^= 1
+					}
+				}
+				budget := ecBudget(n, kTest, est)
+				a, b := net.Pipe()
+				done := make(chan error, 1)
+				go func() { _, err := cascadeServe(newWire(a, RoleAlice, time.Minute), alice, budget); done <- err }()
+				_, leaked, err := cascadeCorrect(newWire(b, RoleBob, time.Minute), bob, est, budget)
+				serveErr := <-done
+				a.Close()
+				b.Close()
+				if err != nil || serveErr != nil {
+					t.Fatalf("n=%d q=%.3f: budget %d too small (leaked %d): %v / %v", n, q, budget, leaked, err, serveErr)
+				}
+				if !bytes.Equal(alice, bob) {
+					t.Fatalf("n=%d q=%.3f: bits differ after Cascade", n, q)
+				}
+				if leaked > budget {
+					t.Fatalf("leaked %d above budget %d", leaked, budget)
+				}
+			}
+		}
+	}
+}
+
+// Alice must stop at the budget however much Bob asks.
+func TestCascadeServeEnforcesBudget(t *testing.T) {
+	const n = 4000
+	alice := randomBits(n)
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	done := make(chan error, 1)
+	go func() { _, err := cascadeServe(newWire(a, RoleAlice, time.Minute), alice, 100); done <- err }()
+	bw := newWire(b, RoleBob, time.Minute)
+	// Pass with block size 1 asks for n parities at once.
+	if err := bw.send(message{Type: msgECPass, K: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("Alice answered more parities than her budget")
+	}
 }

@@ -27,6 +27,38 @@ import (
 // Every parity Alice reveals is public. Both sides count these bits; the count
 // is leak_EC in the key-length formula.
 
+// ecBudget is the number of parity bits that error correction may reveal. It
+// is computed from public data only (the number of key bits n, the number of
+// test bits kTest and the error rate qber seen on them) before error
+// correction starts, and the key length is computed with this number, not with
+// the number of bits actually revealed. Alice refuses to answer more parities
+// than the budget, so the budget is a real limit and the proof never needs the
+// data-dependent leak. If the budget is too small for an unlucky run, the
+// session stops (no key); it can never make the key unsafe.
+//
+// The budget is the cost of the first parity of every block in every pass
+// (known exactly from n and the starting block size), plus, for each error,
+// log2(starting block size) + 1 bits for the binary searches, for the number of
+// errors up to 4 standard errors above the observed rate (and at least the
+// "rule of three" 3/kTest). Measured costs are about log2(k0) + 0.4 per error
+// at 0.1%–8% error rates, see TestEcBudgetHolds.
+func ecBudget(n, kTest int, qber float64) int {
+	if n <= 0 {
+		return 0
+	}
+	kt := float64(max(kTest, 1))
+	qHi := math.Min(0.5, qber+4*math.Sqrt(qber*(1-qber)/kt)+3/kt)
+	k := initialBlockSize(qber, n)
+	perError := math.Log2(float64(k)) + 1
+	maxK := max(n/cascadeMaxDiv, 1)
+	first := 0
+	for pass, kp := 0, k; pass < cascadePasses; pass++ {
+		first += (n + kp - 1) / kp
+		kp = min(kp*2, maxK)
+	}
+	return first + int(math.Ceil(float64(n)*qHi*perError)) + 64
+}
+
 // cascadePasses: 8 passes with a block size limit of n/4 left no errors in
 // thousands of simulated runs. It is a variable only so a test can break error
 // correction on purpose. Security never depends on it: leftover errors are
@@ -91,8 +123,8 @@ func initialBlockSize(qber float64, n int) int {
 
 // cascadeServe is run by Alice. It answers Bob's parity questions until Bob
 // says he is done, and returns how many parity bits were revealed. It stops
-// with an error if Bob asks for more than maxLeak bits, since the key would
-// then have no secrecy left anyway.
+// with an error if Bob asks for more than maxLeak bits (the budget, see
+// ecBudget), without answering the request that would exceed it.
 func cascadeServe(w *wire, bits []uint8, maxLeak int) (leaked int, err error) {
 	n := len(bits)
 	var passes []layout
@@ -129,10 +161,10 @@ func cascadeServe(w *wire, bits []uint8, maxLeak int) (leaked int, err error) {
 		default:
 			return leaked, protocolErrorf("unexpected %q message during error correction", m.Type)
 		}
-		leaked += len(reply)
-		if leaked > maxLeak {
-			return leaked, protocolErrorf("error correction revealed more than %d bits", maxLeak)
+		if leaked+len(reply) > maxLeak {
+			return leaked, protocolErrorf("error correction needs more than the budget of %d parity bits", maxLeak)
 		}
+		leaked += len(reply)
 		if err := w.send(message{Type: msgParityReply, Count: len(reply), Bits: bitutil.Pack(reply)}); err != nil {
 			return leaked, err
 		}
@@ -146,12 +178,13 @@ type cascade struct {
 	passes    []layout
 	leaked    int
 	corrected int
+	maxLeak   int // the budget; Bob stops asking beyond it
 }
 
 // cascadeCorrect is run by Bob. It changes bits in place so they match
 // Alice's, and returns the number of fixed bits and revealed parity bits.
-func cascadeCorrect(w *wire, bits []uint8, qber float64) (corrected, leaked int, err error) {
-	c := &cascade{w: w, bits: bits}
+func cascadeCorrect(w *wire, bits []uint8, qber float64, maxLeak int) (corrected, leaked int, err error) {
+	c := &cascade{w: w, bits: bits, maxLeak: maxLeak}
 	err = c.run(qber)
 	if err == nil {
 		err = w.send(message{Type: msgECDone})
@@ -172,6 +205,9 @@ func (c *cascade) reply(count int) ([]uint8, error) {
 		return nil, protocolErrorf("%v", err)
 	}
 	c.leaked += count
+	if c.leaked > c.maxLeak {
+		return nil, protocolErrorf("error correction needs more than the budget of %d parity bits", c.maxLeak)
+	}
 	return bits, nil
 }
 

@@ -87,7 +87,7 @@ the approach used here. How each applies to this code:
 | The proof does not condition on the right events (accept, key length). | **Not addressed.** I made no such argument. |
 | Iterative sifting and announcements break the sampling estimate. | Not used here: sizes are fixed and the subset is chosen after sifting. |
 | The Fung–Ma–Chau γ is a Taylor approximation, not a bound. | Only in `paper` mode. `conservative` and `sharp` do not use it. |
-| The error correction cost is taken from the number of bits actually leaked. The proof needs a bound fixed by the announcements. | **Same flaw here.** `keyLength(leak)` uses the real Cascade leak. A fix needs a worst-case leak bound for the Cascade layout (passes × blocks plus errors × log2(block)) and an abort when it is exceeded. Cascade's overhead varies from 1.1× to 2× the theoretical minimum (measured at 0.2%–1% error), so a flat factor would cost a lot of key. Open. |
+| The error correction cost is taken from the number of bits actually leaked. The proof needs a bound fixed by the announcements. | **Fixed.** `ecBudget` (cascade.go) fixes a limit from public data (n, test bits, observed error rate) before error correction; Alice refuses to answer more parities than the limit; the key length uses the limit, not the real leak. `TestEcBudgetHolds`, `TestCascadeServeEnforcesBudget`. The limit is an empirical model (setup parities + log2(first block)+1 per error, 4 standard errors above the observed rate), not a worst case. If it is too low the session stops (no key); it cannot weaken the key. It costs about 8% of the key at 10 km. |
 | Source must be perfect (intensity, phase). | Assumed (A3). |
 | Random variables, fixed parameters and observed values are mixed up in the Hoeffding steps. | The same here: I use realized counts of the chosen subset (see above). |
 
@@ -105,5 +105,4 @@ comes from bounding the single-photon error count from a few decoy classes
 4. The simulation runs over TCP: an attacker on that connection reads the
    "photons".
 5. Trusted relays know the key in network mode.
-6. The error correction cost uses the actual leak (see the table above).
-7. `pkg/mdi` is experimental: own derivation, Bell states merged, error correction only modeled, no protocol, no review.
+6. `pkg/mdi` is experimental: own derivation, Bell states merged, error correction only modeled, no protocol, no review.

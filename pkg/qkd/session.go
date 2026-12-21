@@ -206,6 +206,7 @@ type Stats struct {
 	Margin        float64 // μ, the statistical margin
 	Corrected     int     // bits fixed by Cascade (Bob only)
 	LeakEC        int     // parity bits revealed by Cascade
+	LeakBudget    int     // the limit fixed before error correction; the key length uses this
 	VerifyBits    int     // length of the key check hash
 	SecretBits    int     // ℓ, length of the key after privacy amplification
 	PSKUsed       int     // pre-shared key bytes used (and later replaced)
@@ -708,7 +709,9 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 	}
 
 	// 5. Error correction: answer Bob's parity questions.
-	leak, err := cascadeServe(cw, raw, len(raw))
+	budget := ecBudget(len(raw), len(testIdx), s.Stats.QBER)
+	s.Stats.LeakBudget = budget
+	leak, err := cascadeServe(cw, raw, budget)
 	s.Stats.LeakEC = leak
 	if err != nil {
 		return fmt.Errorf("error correction: %w", err)
@@ -734,7 +737,7 @@ func (s *Session) runAlice(qw *wire, cfg Config) error {
 	}
 
 	// 7. Privacy amplification with a random Toeplitz matrix.
-	l := b.keyLength(leak)
+	l := b.keyLength(budget)
 	if l < cfg.minKeyBits() {
 		return fmt.Errorf("%w: only %d secret bits left, need %d", ErrNotEnoughKey, l, cfg.minKeyBits())
 	}
@@ -948,7 +951,9 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 
 	// 5. Error correction.
 	raw := pick(bits, keyIdx)
-	corrected, leak, err := cascadeCorrect(cw, raw, s.Stats.QBER)
+	budget := ecBudget(len(raw), len(testIdx), s.Stats.QBER)
+	s.Stats.LeakBudget = budget
+	corrected, leak, err := cascadeCorrect(cw, raw, s.Stats.QBER, budget)
 	s.Stats.Corrected, s.Stats.LeakEC = corrected, leak
 	if err != nil {
 		return fmt.Errorf("error correction: %w", err)
@@ -991,7 +996,7 @@ func (s *Session) runBob(qw *wire, cfg Config) error {
 		return err
 	}
 	l := m.Length
-	if bound := b.keyLength(leak); l > bound || l%8 != 0 || l < cfg.minKeyBits() {
+	if bound := b.keyLength(budget); l > bound || l%8 != 0 || l < cfg.minKeyBits() {
 		return protocolErrorf("key length %d not allowed (bound %d, minimum %d)", l, bound, cfg.minKeyBits())
 	}
 	pseed, err := unpack(m.Seed, uhash.ToeplitzSeedLen(len(raw), l), "privacy amplification seed")
