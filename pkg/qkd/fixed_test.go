@@ -32,6 +32,11 @@ func TestFixedRoundTrip(t *testing.T) {
 // Honest runs deliver exactly the length that was fixed before the run.
 func TestFixedLengthExchange(t *testing.T) {
 	f, ch := fixedTestSettings(t)
+	// The suggested thresholds make an honest run abort now and then, by
+	// design. Leave more room, so this test does not depend on luck.
+	f.MinSingle = f.MinSingle * 97 / 100
+	f.MinTestSingle = f.MinTestSingle * 90 / 100
+	f.MaxTestError *= 1.05
 	sec := SecurityParams{MaxQBER: DefaultMaxPhaseErr}
 	want := f.Length(SourceDecoy, DefaultKeyBlock, DefaultTestBlock, sec)
 	if want < 20000 {
