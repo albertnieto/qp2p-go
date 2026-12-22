@@ -24,3 +24,20 @@ jobs:
           go test -run='^$' -fuzz=FuzzPolyDistinct -fuzztime=10s ./internal/uhash/
       - name: Demo
         run: go run ./cmd/qkd demo -q
+
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: albertnieto/qkd-rust
+          path: qkd-rust
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: cargo build --release -p qkd-ffi --manifest-path qkd-rust/Cargo.toml
+      - run: go test -tags qkdrust ./pkg/qkdrs
+        env:
+          CGO_CFLAGS: -I${{ github.workspace }}/qkd-rust/ffi/include
+          CGO_LDFLAGS: -L${{ github.workspace }}/qkd-rust/target/release

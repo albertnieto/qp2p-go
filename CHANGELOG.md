@@ -4,6 +4,7 @@
 
 Added
 - Exact random sampling (Bernoulli, Poisson, intensity choice) from `crypto/rand`.
+- `pkg/qkdrs`: key exchange with the Rust library qkd-rust (build tag `qkdrust`).
 - Fixed-length mode (`-fixed`, `Config.Fixed`): the key length and acceptance thresholds are agreed before the session; `qkd plan` suggests them.
 - Fixed random sample sizes (`-key-block`, `-test-block`) and exact subset selection.
 - `qkd plan` and `qkd.Plan`: suggest pulses and block sizes for a link.
